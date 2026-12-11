@@ -1,0 +1,290 @@
+import { useRef, useState } from 'react';
+import { ImagePlus, Loader2, RefreshCw, Send, X, AlertCircle } from 'lucide-react';
+import type { ModerationSettings, PendingImage, Post } from '../types';
+import { generateAnonymousAlias, formatBytes } from '../lib/identity';
+import {
+  compressImageToWebP,
+  MAX_IMAGES_PER_POST,
+  uploadPendingImageToSupabase,
+} from '../lib/imageProcessor';
+import { createPost, validateContentOnServer } from '../lib/api';
+
+interface PostComposerProps {
+  settings: ModerationSettings;
+  storageConfigured: boolean;
+  onPostCreated: (post: Post) => void;
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+}
+
+export function PostComposer({
+  settings,
+  storageConfigured,
+  onPostCreated,
+  inputRef,
+}: PostComposerProps) {
+  const [alias, setAlias] = useState<string>(() => generateAnonymousAlias());
+  const [content, setContent] = useState('');
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const maxImages = Math.min(MAX_IMAGES_PER_POST, settings.maxImagesPerPost);
+  const maxLen = settings.maxPostLength || 2000;
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    setErrorMsg(null);
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const remaining = maxImages - pendingImages.length;
+    if (remaining <= 0) {
+      setErrorMsg(`Maximum ${maxImages} images allowed per post.`);
+      e.target.value = '';
+      return;
+    }
+
+    const toProcess = files.slice(0, remaining);
+    if (files.length > remaining) {
+      setErrorMsg(`Only ${remaining} more image(s) can be added (max ${maxImages}).`);
+    }
+
+    setIsCompressing(true);
+    try {
+      const compressed: PendingImage[] = [];
+      for (const file of toProcess) {
+        const item = await compressImageToWebP(file);
+        compressed.push(item);
+      }
+      setPendingImages((prev) => [...prev, ...compressed]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to process selected image.');
+    } finally {
+      setIsCompressing(false);
+      e.target.value = '';
+    }
+  }
+
+  function removeImage(id: string) {
+    setPendingImages((prev) => {
+      const target = prev.find((img) => img.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((img) => img.id !== id);
+    });
+    setErrorMsg(null);
+  }
+
+  async function handlePublish(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg(null);
+
+    if (!settings.postingEnabled) {
+      setErrorMsg('New posts are temporarily paused.');
+      return;
+    }
+
+    const trimmed = content.trim();
+    if (!trimmed && pendingImages.length === 0) {
+      setErrorMsg('Write a thought or attach at least one image before publishing.');
+      return;
+    }
+
+    if (trimmed.length > maxLen) {
+      setErrorMsg(`Post exceeds the ${maxLen} character limit.`);
+      return;
+    }
+
+    if (pendingImages.length > 0 && !storageConfigured) {
+      setErrorMsg(
+        'Image uploads require Supabase Storage configuration (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY). Remove the images to publish a permanent text-only post, or configure Supabase.'
+      );
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const uploadedUrls: string[] = [];
+      const uploadedKeys: string[] = [];
+
+      for (const img of pendingImages) {
+        const res = await uploadPendingImageToSupabase(img);
+        uploadedUrls.push(res.publicUrl);
+        uploadedKeys.push(res.objectKey);
+      }
+
+      const validated = await validateContentOnServer({
+        kind: 'post',
+        content: trimmed,
+        images: uploadedUrls,
+        maxLength: maxLen,
+      });
+
+      const created = await createPost({
+        authorAlias: alias,
+        content: validated.sanitized,
+        images: uploadedUrls,
+        imageKeys: uploadedKeys,
+        topics: validated.topics,
+        retentionDays: settings.postRetentionDays,
+      });
+
+      pendingImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      setPendingImages([]);
+      setContent('');
+      setAlias(generateAnonymousAlias());
+      onPostCreated(created);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to publish post.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  return (
+    <section
+      aria-label="Create a post"
+      className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shadow-sm dark:shadow-[0_10px_30px_-15px_rgba(0,0,0,0.8)] overflow-hidden"
+    >
+      <div className="crimson-hairline" />
+      <form onSubmit={handlePublish} className="p-4 sm:p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA] min-w-0">
+            <span>Posting as</span>
+            <span className="font-semibold text-zinc-900 dark:text-[#F5F5F5] truncate">
+              {alias}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAlias(generateAnonymousAlias())}
+            disabled={isSubmitting}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] transition-colors py-1.5 px-2.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#202020] whitespace-nowrap shrink-0"
+            title="Generate a different anonymous identity"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            New Alias
+          </button>
+        </div>
+
+        <textarea
+          ref={inputRef}
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="Speak into the dark. Add #topics to tag your post..."
+          disabled={!settings.postingEnabled || isSubmitting}
+          rows={3}
+          maxLength={maxLen}
+          className="w-full resize-y min-h-[88px] max-h-[260px] rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C] dark:focus:border-[#EF4444] transition-colors"
+        />
+
+        {pendingImages.length > 0 && (
+          <div className="grid grid-cols-3 gap-2.5">
+            {pendingImages.map((img) => (
+              <div
+                key={img.id}
+                className="relative group aspect-square rounded-xl overflow-hidden bg-zinc-100 dark:bg-[#202020] border border-zinc-200 dark:border-white/10"
+              >
+                <img
+                  src={img.previewUrl}
+                  alt={img.fileName}
+                  className="w-full h-full object-cover"
+                />
+                <button
+                  type="button"
+                  onClick={() => removeImage(img.id)}
+                  aria-label={`Remove ${img.fileName}`}
+                  className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/75 hover:bg-[#B91C1C] text-white flex items-center justify-center transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+                <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent px-2 py-1 text-[10px] font-mono-tabular text-zinc-200 truncate">
+                  WebP · {formatBytes(img.compressedBytes)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/30 px-3 py-2.5 text-xs text-red-700 dark:text-red-300"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              multiple
+              onChange={handleFileSelect}
+              className="hidden"
+            />
+            {maxImages > 0 && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={
+                  isCompressing ||
+                  isSubmitting ||
+                  pendingImages.length >= maxImages ||
+                  !settings.postingEnabled
+                }
+                className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-[#202020] hover:bg-zinc-200 dark:hover:bg-[#2A2A2A] disabled:opacity-50 text-xs font-medium text-zinc-800 dark:text-[#F5F5F5] transition-colors whitespace-nowrap shrink-0"
+              >
+                {isCompressing ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[#EF4444]" />
+                ) : (
+                  <ImagePlus className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444]" />
+                )}
+                <span>
+                  {isCompressing
+                    ? 'Compressing...'
+                    : `Images (${pendingImages.length}/${maxImages})`}
+                </span>
+              </button>
+            )}
+            <span className="text-xs font-mono-tabular text-zinc-400 dark:text-zinc-500">
+              {content.length}/{maxLen}
+            </span>
+          </div>
+
+          <button
+            type="submit"
+            disabled={
+              isSubmitting ||
+              isCompressing ||
+              !settings.postingEnabled ||
+              (content.trim().length === 0 && pendingImages.length === 0)
+            }
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[40px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-semibold shadow-sm shadow-[#B91C1C]/30 transition-all whitespace-nowrap shrink-0"
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Publishing...</span>
+              </>
+            ) : (
+              <>
+                <Send className="w-4 h-4" />
+                <span>Publish Post</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <p className="text-[11px] text-zinc-500 dark:text-zinc-500 leading-relaxed pt-0.5">
+          {pendingImages.length > 0
+            ? `No registration required · Posts with images expire automatically after ${settings.postRetentionDays} days · Subject to rate limits and moderation.`
+            : 'No registration required · Text-only posts remain permanently · Subject to rate limits and moderation.'}
+        </p>
+      </form>
+    </section>
+  );
+}

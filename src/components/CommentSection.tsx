@@ -1,0 +1,275 @@
+import { useEffect, useMemo, useState } from 'react';
+import { CornerDownRight, Flag, Loader2, Send } from 'lucide-react';
+import type { CommentItem } from '../types';
+import { formatRelativeTime, generateAnonymousAlias } from '../lib/identity';
+import { createComment, fetchPostComments, validateContentOnServer } from '../lib/api';
+
+interface CommentSectionProps {
+  postId: string;
+  postExpiresAt: Date | null;
+  onCommentAdded: () => void;
+  onReportComment: (commentId: string) => void;
+}
+
+export function CommentSection({
+  postId,
+  postExpiresAt,
+  onCommentAdded,
+  onReportComment,
+}: CommentSectionProps) {
+  const [comments, setComments] = useState<CommentItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [commentText, setCommentText] = useState('');
+  const [alias, setAlias] = useState(() => generateAnonymousAlias());
+  const [replyingTo, setReplyingTo] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    fetchPostComments(postId)
+      .then((rows) => {
+        if (active) setComments(rows);
+      })
+      .catch(() => {
+        if (active) setError('Unable to load comments.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [postId]);
+
+  const { topLevel, repliesByParent } = useMemo(() => {
+    const top: CommentItem[] = [];
+    const map = new Map<string, CommentItem[]>();
+    for (const c of comments) {
+      if (!c.parentCommentId) {
+        top.push(c);
+      } else {
+        const list = map.get(c.parentCommentId) || [];
+        list.push(c);
+        map.set(c.parentCommentId, list);
+      }
+    }
+    return { topLevel: top, repliesByParent: map };
+  }, [comments]);
+
+  async function handleSubmit(e: React.FormEvent, parentCommentId: string) {
+    e.preventDefault();
+    const raw = parentCommentId ? replyText : commentText;
+    if (!raw.trim()) return;
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const validated = await validateContentOnServer({
+        kind: 'comment',
+        content: raw,
+        maxLength: 1000,
+      });
+
+      const created = await createComment({
+        postId,
+        parentCommentId,
+        authorAlias: parentCommentId ? generateAnonymousAlias() : alias,
+        content: validated.sanitized,
+        postExpiresAt,
+      });
+
+      setComments((prev) => [...prev, created]);
+      if (parentCommentId) {
+        setReplyText('');
+        setReplyingTo(null);
+      } else {
+        setCommentText('');
+        setAlias(generateAnonymousAlias());
+      }
+      onCommentAdded();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to post comment.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="border-t border-zinc-200 dark:border-white/[0.06] bg-zinc-50/70 dark:bg-[#111111] px-4 sm:px-5 py-4 space-y-4">
+      <form onSubmit={(e) => handleSubmit(e, '')} className="space-y-2">
+        <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-[#A1A1AA]">
+          <span>
+            Commenting as{' '}
+            <strong className="font-medium text-zinc-800 dark:text-[#F5F5F5]">{alias}</strong>
+          </span>
+          <span className="font-mono-tabular">{commentText.length}/1000</span>
+        </div>
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={commentText}
+            onChange={(e) => setCommentText(e.target.value)}
+            maxLength={1000}
+            placeholder="Add an anonymous comment..."
+            disabled={submitting}
+            className="flex-1 min-w-0 min-h-[42px] rounded-xl bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3.5 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
+          />
+          <button
+            type="submit"
+            disabled={submitting || !commentText.trim()}
+            aria-label="Send comment"
+            className="min-h-[42px] px-4 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            {submitting && !replyingTo ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Send className="w-4 h-4" />
+            )}
+            <span className="hidden sm:inline">Comment</span>
+          </button>
+        </div>
+      </form>
+
+      {error && (
+        <p className="text-xs text-red-600 dark:text-red-400" role="alert">
+          {error}
+        </p>
+      )}
+
+      {loading ? (
+        <div className="space-y-2.5 py-2">
+          <div className="h-10 rounded-lg bg-zinc-200/70 dark:bg-[#202020] animate-pulse" />
+          <div className="h-10 rounded-lg bg-zinc-200/70 dark:bg-[#202020] animate-pulse w-5/6" />
+        </div>
+      ) : topLevel.length === 0 ? (
+        <p className="text-xs text-zinc-500 dark:text-[#A1A1AA] py-1">
+          No comments yet. Start the thread below.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {topLevel.map((comment) => {
+            const replies = repliesByParent.get(comment.id) || [];
+            return (
+              <div key={comment.id} className="space-y-2">
+                <div className="rounded-xl bg-white dark:bg-[#181818] border border-zinc-200/80 dark:border-white/[0.06] px-3.5 py-2.5">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA] min-w-0">
+                      <span className="font-semibold text-zinc-900 dark:text-[#F5F5F5] truncate">
+                        {comment.authorAlias}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular whitespace-nowrap">
+                        {formatRelativeTime(comment.createdAt)}
+                      </span>
+                    </div>
+                    {!comment.isRemoved && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplyingTo(replyingTo === comment.id ? null : comment.id);
+                            setReplyText('');
+                          }}
+                          className="text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] px-2 py-1 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          Reply
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onReportComment(comment.id)}
+                          aria-label="Report comment"
+                          className="p-1.5 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
+                        >
+                          <Flag className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <p
+                    className={`text-sm leading-relaxed break-words ${
+                      comment.isRemoved
+                        ? 'italic text-zinc-400 dark:text-zinc-500'
+                        : 'text-zinc-800 dark:text-zinc-200'
+                    }`}
+                  >
+                    {comment.content}
+                  </p>
+                </div>
+
+                {replyingTo === comment.id && (
+                  <form
+                    onSubmit={(e) => handleSubmit(e, comment.id)}
+                    className="ml-5 sm:ml-7 flex gap-2 items-center"
+                  >
+                    <CornerDownRight className="w-4 h-4 text-zinc-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      maxLength={1000}
+                      placeholder={`Reply to ${comment.authorAlias}...`}
+                      autoFocus
+                      className="flex-1 min-w-0 min-h-[38px] rounded-lg bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3 text-xs text-zinc-900 dark:text-[#F5F5F5] focus:outline-none focus:border-[#B91C1C]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={submitting || !replyText.trim()}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-xs font-medium whitespace-nowrap shrink-0"
+                    >
+                      Reply
+                    </button>
+                  </form>
+                )}
+
+                {replies.length > 0 && (
+                  <div className="ml-4 sm:ml-6 pl-3 border-l border-zinc-300 dark:border-white/10 space-y-2">
+                    {replies.map((reply) => (
+                      <div
+                        key={reply.id}
+                        className="rounded-xl bg-white dark:bg-[#161616] border border-zinc-200/70 dark:border-white/[0.05] px-3 py-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA] min-w-0">
+                            <span className="font-semibold text-zinc-900 dark:text-[#F5F5F5] truncate">
+                              {reply.authorAlias}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular whitespace-nowrap">
+                              {formatRelativeTime(reply.createdAt)}
+                            </span>
+                          </div>
+                          {!reply.isRemoved && (
+                            <button
+                              type="button"
+                              onClick={() => onReportComment(reply.id)}
+                              aria-label="Report reply"
+                              className="p-1 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
+                            >
+                              <Flag className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <p
+                          className={`text-xs sm:text-sm leading-relaxed break-words ${
+                            reply.isRemoved
+                              ? 'italic text-zinc-400 dark:text-zinc-500'
+                              : 'text-zinc-800 dark:text-zinc-200'
+                          }`}
+                        >
+                          {reply.content}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,554 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
+import {
+  ArrowLeft,
+  Flame,
+  Home,
+  Info,
+  Loader2,
+  Moon,
+  PenSquare,
+  Search,
+  Sparkles,
+  Sun,
+  X,
+} from 'lucide-react';
+import type { FeedSort, Post } from '../types';
+import {
+  DEFAULT_MODERATION_SETTINGS,
+  ensureVoterId,
+  fetchCommunityStats,
+  fetchPostsPage,
+  fetchServerHealth,
+  fetchSinglePost,
+} from '../lib/api';
+import { testFirestoreConnection } from '../lib/firebase';
+import { BrandLogo } from './BrandLogo';
+import { PostComposer } from './PostComposer';
+import { PostCard } from './PostCard';
+import { CommunityPanels } from './CommunityPanels';
+import { ReportModal } from './ReportModal';
+
+interface UnifiedFeedAppProps {
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+}
+
+export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
+  const { postId } = useParams<{ postId?: string }>();
+  const navigate = useNavigate();
+
+  const [sort, setSort] = useState<FeedSort>('newest');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
+
+  const [posts, setPosts] = useState<Post[]>([]);
+  const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingFeed, setLoadingFeed] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [singlePost, setSinglePost] = useState<Post | null>(null);
+  const [singleLoading, setSingleLoading] = useState(false);
+
+  const [voterId, setVoterId] = useState('');
+  const [storageConfigured, setStorageConfigured] = useState(false);
+  const [activePostsCount, setActivePostsCount] = useState(0);
+
+  const [reportTarget, setReportTarget] = useState<{
+    targetType: 'post' | 'comment';
+    targetId: string;
+    postId: string;
+  } | null>(null);
+  const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    void testFirestoreConnection();
+    void ensureVoterId().then(setVoterId);
+    void fetchServerHealth().then((h) => setStorageConfigured(h.storageConfigured));
+    void fetchCommunityStats().then((s) => setActivePostsCount(s.activePostsCount));
+  }, []);
+
+  const loadFeed = useCallback(async (mode: FeedSort) => {
+    setLoadingFeed(true);
+    setFeedError(null);
+    try {
+      const res = await fetchPostsPage({ sort: mode, pageSize: 12 });
+      setPosts(res.posts);
+      setLastDoc(res.lastDoc);
+      setHasMore(res.hasMore);
+    } catch {
+      setFeedError('Unable to load the feed right now. Please refresh.');
+    } finally {
+      setLoadingFeed(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!postId) {
+      void loadFeed(sort);
+    }
+  }, [postId, sort, loadFeed]);
+
+  useEffect(() => {
+    if (!postId) {
+      setSinglePost(null);
+      return;
+    }
+    let active = true;
+    setSingleLoading(true);
+    fetchSinglePost(postId)
+      .then((found) => {
+        if (active) setSinglePost(found);
+      })
+      .catch(() => {
+        if (active) setSinglePost(null);
+      })
+      .finally(() => {
+        if (active) setSingleLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [postId]);
+
+  async function handleLoadMore() {
+    if (!lastDoc || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetchPostsPage({ sort, lastDoc, pageSize: 12 });
+      setPosts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
+      });
+      setLastDoc(res.lastDoc);
+      setHasMore(res.hasMore);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  const displayedPosts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return posts.filter((p) => {
+      if (selectedTopic && !p.topics.includes(selectedTopic)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        p.content.toLowerCase().includes(q) ||
+        p.authorAlias.toLowerCase().includes(q) ||
+        p.topics.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [posts, searchQuery, selectedTopic]);
+
+  function focusComposer() {
+    if (postId) {
+      navigate('/');
+      setTimeout(() => {
+        composerTextareaRef.current?.focus();
+      }, 150);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      composerTextareaRef.current?.focus();
+    }
+  }
+
+  function handleTopicSelection(topic: string | null) {
+    setSelectedTopic(topic);
+    setMobileInfoOpen(false);
+    if (postId) navigate('/');
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] pb-20 lg:pb-10">
+      {/* Mobile Top Bar (Compact 52px) */}
+      <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 dark:bg-[#0F0F0F]/90 backdrop-blur-md border-b border-zinc-200 dark:border-white/[0.08] flex items-center justify-between">
+        <Link to="/" className="flex items-center gap-2.5 min-w-0">
+          <BrandLogo size="sm" />
+          <span className="font-display text-sm font-bold tracking-wider truncate">
+            DARK MONASTALKS
+          </span>
+        </Link>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label="Toggle color theme"
+          className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]"
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+      </header>
+
+      {/* Main Responsive 3-Column Unified Container */}
+      <div className="max-w-[1320px] mx-auto px-3 sm:px-6 lg:px-8 pt-4 lg:pt-6 flex items-start gap-6 xl:gap-8">
+        {/* Desktop Left Sidebar */}
+        <aside className="hidden lg:flex flex-col justify-between w-64 shrink-0 sticky top-6 h-[calc(100vh-3rem)] rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5">
+          <div className="space-y-6">
+            <Link to="/" className="flex flex-col items-center text-center gap-3 group">
+              <BrandLogo size="lg" className="group-hover:border-[#EF4444]/60 transition-colors" />
+              <div>
+                <div className="font-display text-base font-bold tracking-wider">
+                  DARK MONASTALKS
+                </div>
+                <div className="text-[11px] font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
+                  SINCE 2026
+                </div>
+              </div>
+            </Link>
+
+            <div className="crimson-hairline" />
+
+            <nav aria-label="Primary navigation" className="space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTopic(null);
+                  setSort('newest');
+                  if (postId) navigate('/');
+                }}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  !postId && sort === 'newest' && !selectedTopic
+                    ? 'bg-[#B91C1C] text-white'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
+                }`}
+              >
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>Newest Feed</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTopic(null);
+                  setSort('popular');
+                  if (postId) navigate('/');
+                }}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  !postId && sort === 'popular' && !selectedTopic
+                    ? 'bg-[#B91C1C] text-white'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
+                }`}
+              >
+                <Flame className="w-4 h-4 shrink-0" />
+                <span>Popular Feed</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={focusComposer}
+                className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+              >
+                <PenSquare className="w-4 h-4 shrink-0 text-[#B91C1C] dark:text-[#EF4444]" />
+                <span>Write Post</span>
+              </button>
+            </nav>
+          </div>
+
+          <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06]">
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-medium text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+            >
+              <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </aside>
+
+        {/* Center Unified Feed Column */}
+        <main className="flex-1 min-w-0 max-w-[680px] mx-auto w-full space-y-4">
+          {postId ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <Link
+                  to="/"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium hover:border-[#B91C1C]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Back to Unified Feed
+                </Link>
+              </div>
+
+              {singleLoading ? (
+                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 flex flex-col items-center gap-3">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#B91C1C]" />
+                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">Loading post...</p>
+                </div>
+              ) : singlePost ? (
+                <PostCard
+                  post={singlePost}
+                  voterId={voterId}
+                  defaultExpandComments={true}
+                  onTopicClick={handleTopicSelection}
+                  onPostUpdated={(updated) => setSinglePost(updated)}
+                  onReportTarget={(target) => setReportTarget(target)}
+                />
+              ) : (
+                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-3">
+                  <h2 className="text-base font-semibold">Post unavailable</h2>
+                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                    This photo post may have expired after 30 days or been removed by moderation.
+                  </p>
+                  <Link
+                    to="/"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
+                  >
+                    Return to Feed
+                  </Link>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Search & Feed Sort Bar */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search posts, aliases, or #topics..."
+                    className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] pl-10 pr-4 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C]"
+                  />
+                </div>
+
+                <div
+                  role="tablist"
+                  aria-label="Feed sort"
+                  className="grid grid-cols-2 p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shrink-0"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sort === 'newest'}
+                    onClick={() => setSort('newest')}
+                    className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      sort === 'newest'
+                        ? 'bg-[#B91C1C] text-white shadow-sm'
+                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Newest
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sort === 'popular'}
+                    onClick={() => setSort('popular')}
+                    className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      sort === 'popular'
+                        ? 'bg-[#B91C1C] text-white shadow-sm'
+                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Popular
+                  </button>
+                </div>
+              </div>
+
+              {/* Post Composer */}
+              <PostComposer
+                settings={DEFAULT_MODERATION_SETTINGS}
+                storageConfigured={storageConfigured}
+                inputRef={composerTextareaRef}
+                onPostCreated={(created) => {
+                  setPosts((prev) => [created, ...prev]);
+                  setActivePostsCount((c) => c + 1);
+                }}
+              />
+
+              {selectedTopic && (
+                <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#B91C1C]/10 border border-[#B91C1C]/30 text-xs">
+                  <span>
+                    Filtering feed by <strong className="text-[#EF4444]">#{selectedTopic}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTopic(null)}
+                    className="font-semibold text-[#B91C1C] dark:text-[#EF4444] hover:underline"
+                  >
+                    Clear filter
+                  </button>
+                </div>
+              )}
+
+              {feedError && (
+                <div className="rounded-xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/30 p-3.5 text-xs text-red-700 dark:text-red-300">
+                  {feedError}
+                </div>
+              )}
+
+              {/* Feed Stream */}
+              {loadingFeed ? (
+                <div className="space-y-4" aria-label="Loading feed">
+                  {[0, 1, 2].map((i) => (
+                    <div
+                      key={i}
+                      className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-3"
+                    >
+                      <div className="h-4 w-40 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                      <div className="h-4 w-full rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                      <div className="h-4 w-4/5 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                      <div className="h-8 w-52 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse pt-2" />
+                    </div>
+                  ))}
+                </div>
+              ) : displayedPosts.length === 0 ? (
+                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-2">
+                  <p className="text-sm font-medium">No posts match your view yet.</p>
+                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                    {searchQuery || selectedTopic
+                      ? 'Try clearing your search or topic filter.'
+                      : 'Publish the first anonymous post above to start the unified feed.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {displayedPosts.map((post) => (
+                    <PostCard
+                      key={post.id}
+                      post={post}
+                      voterId={voterId}
+                      onTopicClick={handleTopicSelection}
+                      onPostUpdated={(updated) =>
+                        setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+                      }
+                      onReportTarget={(target) => setReportTarget(target)}
+                    />
+                  ))}
+
+                  {hasMore && !searchQuery && !selectedTopic && (
+                    <div className="flex justify-center pt-2">
+                      <button
+                        type="button"
+                        onClick={handleLoadMore}
+                        disabled={loadingMore}
+                        className="min-h-[44px] px-6 rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-[#B91C1C] text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                      >
+                        {loadingMore && <Loader2 className="w-4 h-4 animate-spin text-[#EF4444]" />}
+                        <span>{loadingMore ? 'Loading more...' : 'Load Older Posts'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </main>
+
+        {/* Desktop Right Sidebar */}
+        <aside className="hidden xl:block w-80 shrink-0 sticky top-6">
+          <CommunityPanels
+            activePostsCount={activePostsCount}
+            posts={posts}
+            selectedTopic={selectedTopic}
+            retentionDays={DEFAULT_MODERATION_SETTINGS.postRetentionDays}
+            onSelectTopic={handleTopicSelection}
+          />
+        </aside>
+      </div>
+
+      {/* Mobile Bottom Navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[56px] bg-white/95 dark:bg-[#0F0F0F]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] grid grid-cols-4 items-center"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setSort('newest');
+            setSelectedTopic(null);
+            if (postId) navigate('/');
+          }}
+          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+            !postId && sort === 'newest'
+              ? 'text-[#B91C1C] dark:text-[#EF4444]'
+              : 'text-zinc-500 dark:text-[#A1A1AA]'
+          }`}
+        >
+          <Home className="w-5 h-5" />
+          <span>Newest</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSort('popular');
+            setSelectedTopic(null);
+            if (postId) navigate('/');
+          }}
+          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+            !postId && sort === 'popular'
+              ? 'text-[#B91C1C] dark:text-[#EF4444]'
+              : 'text-zinc-500 dark:text-[#A1A1AA]'
+          }`}
+        >
+          <Flame className="w-5 h-5" />
+          <span>Popular</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={focusComposer}
+          className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-500 dark:text-[#A1A1AA]"
+        >
+          <PenSquare className="w-5 h-5 text-[#B91C1C] dark:text-[#EF4444]" />
+          <span>Post</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMobileInfoOpen(true)}
+          className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-500 dark:text-[#A1A1AA]"
+        >
+          <Info className="w-5 h-5" />
+          <span>Community</span>
+        </button>
+      </nav>
+
+      {/* Mobile Community Drawer */}
+      {mobileInfoOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="lg:hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end"
+          onClick={() => setMobileInfoOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[85vh] overflow-y-auto rounded-t-3xl bg-[#F4F4F5] dark:bg-[#090909] border-t border-zinc-200 dark:border-white/10 p-4 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-display text-sm font-bold">Community & Guidelines</span>
+              <button
+                type="button"
+                onClick={() => setMobileInfoOpen(false)}
+                className="p-2 rounded-xl text-zinc-500"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <CommunityPanels
+              activePostsCount={activePostsCount}
+              posts={posts}
+              selectedTopic={selectedTopic}
+              retentionDays={DEFAULT_MODERATION_SETTINGS.postRetentionDays}
+              onSelectTopic={handleTopicSelection}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Report Modal */}
+      <ReportModal target={reportTarget} onClose={() => setReportTarget(null)} />
+    </div>
+  );
+}

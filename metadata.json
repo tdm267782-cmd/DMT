@@ -1,0 +1,6 @@
+{
+  "name": "Dark Monastalks",
+  "description": "An anonymous, ephemeral social network with a unified feed, media sharing, threaded discussions, and automatic 30-day post expiration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

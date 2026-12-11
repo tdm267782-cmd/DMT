@@ -1,0 +1,459 @@
+import {
+  collection,
+  doc,
+  getCountFromServer,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  startAfter,
+  Timestamp,
+  where,
+  writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import type {
+  CommentItem,
+  FeedSort,
+  ModerationSettings,
+  Post,
+  PostType,
+  ReactionType,
+  ReportReason,
+} from '../types';
+
+const EPOCH_FLOOR = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z'));
+
+export const DEFAULT_MODERATION_SETTINGS: ModerationSettings = {
+  postingEnabled: true,
+  maxPostLength: 2000,
+  maxImagesPerPost: 3,
+  postRetentionDays: 30,
+  blockedKeywords: [],
+};
+
+function inferPostType(d: DocumentData, images: string[], content: string): PostType {
+  if (d.postType === 'text' || d.postType === 'photo' || d.postType === 'text_photo') {
+    return d.postType;
+  }
+  if (images.length === 0) return 'text';
+  return content.trim().length > 0 ? 'text_photo' : 'photo';
+}
+
+function mapPostData(id: string, d: DocumentData): Post {
+  const images = Array.isArray(d.images) ? d.images.map(String) : [];
+  const content = String(d.content || '');
+  const postType = inferPostType(d, images, content);
+  const hasExpiry =
+    typeof d.hasExpiry === 'boolean' ? d.hasExpiry : postType !== 'text';
+  const expiresAt =
+    hasExpiry && d.expiresAt instanceof Timestamp ? d.expiresAt.toDate() : null;
+
+  return {
+    id,
+    postType,
+    hasExpiry,
+    authorAlias: String(d.authorAlias || 'Unknown Voice #000'),
+    content,
+    images,
+    imageKeys: Array.isArray(d.imageKeys) ? d.imageKeys.map(String) : [],
+    topics: Array.isArray(d.topics) ? d.topics.map(String) : [],
+    likesCount: Number(d.likesCount || 0),
+    dislikesCount: Number(d.dislikesCount || 0),
+    commentsCount: Number(d.commentsCount || 0),
+    engagementScore: Number(d.engagementScore || 0),
+    status: d.status === 'removed' ? 'removed' : 'active',
+    createdAt: d.createdAt instanceof Timestamp ? d.createdAt.toDate() : new Date(),
+    expiresAt,
+  };
+}
+
+function isPostVisibleInFeed(post: Post, nowMs: number): boolean {
+  if (post.status !== 'active') return false;
+  if (!post.hasExpiry) return true; // Text-only posts remain permanently
+  if (!post.expiresAt) return false;
+  return post.expiresAt.getTime() > nowMs; // Immediately hide expired photo posts
+}
+
+function mapCommentDoc(snap: QueryDocumentSnapshot<DocumentData>): CommentItem {
+  const d = snap.data();
+  return {
+    id: snap.id,
+    postId: String(d.postId || ''),
+    parentCommentId: String(d.parentCommentId || ''),
+    authorAlias: String(d.authorAlias || 'Silent Mind #000'),
+    content: String(d.content || ''),
+    isRemoved: Boolean(d.isRemoved),
+    createdAt: d.createdAt instanceof Timestamp ? d.createdAt.toDate() : new Date(),
+    expiresAt: d.expiresAt instanceof Timestamp ? d.expiresAt.toDate() : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Backend Session & Validation Helpers
+// ---------------------------------------------------------------------------
+export async function fetchServerHealth(): Promise<{
+  ok: boolean;
+  storageConfigured: boolean;
+  maxImageBytes: number;
+}> {
+  const res = await fetch('/api/health');
+  if (!res.ok) {
+    return { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    storageConfigured: boolean;
+    maxImageBytes: number;
+  };
+}
+
+export async function ensureVoterId(): Promise<string> {
+  try {
+    const res = await fetch('/api/session/voter', { credentials: 'include' });
+    if (res.ok) {
+      const data = (await res.json()) as { voterId?: string };
+      if (data.voterId) return data.voterId;
+    }
+  } catch {
+    // Fallback below if network momentarily interrupted
+  }
+  const key = 'dm_voter_fallback';
+  let local = localStorage.getItem(key);
+  if (!local) {
+    local = `dm_v_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    localStorage.setItem(key, local);
+  }
+  return local;
+}
+
+export async function validateContentOnServer(params: {
+  kind: 'post' | 'comment';
+  content: string;
+  images?: string[];
+  maxLength?: number;
+}): Promise<{ sanitized: string; topics: string[] }> {
+  const res = await fetch('/api/content/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    sanitized?: string;
+    topics?: string[];
+    error?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'Content validation failed.');
+  }
+  return {
+    sanitized: data.sanitized || '',
+    topics: Array.isArray(data.topics) ? data.topics : [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified Feed Queries (Newest & Popular)
+// ---------------------------------------------------------------------------
+export async function fetchPostsPage(params: {
+  sort: FeedSort;
+  lastDoc?: QueryDocumentSnapshot<DocumentData> | null;
+  pageSize?: number;
+}): Promise<{
+  posts: Post[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  const pageSize = params.pageSize || 12;
+  const colRef = collection(db, 'posts');
+
+  try {
+    const baseQuery =
+      params.sort === 'popular'
+        ? query(
+            colRef,
+            where('engagementScore', '>=', 0),
+            orderBy('engagementScore', 'desc'),
+            ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
+            limit(pageSize)
+          )
+        : query(
+            colRef,
+            where('createdAt', '>=', EPOCH_FLOOR),
+            orderBy('createdAt', 'desc'),
+            ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
+            limit(pageSize)
+          );
+
+    const snap = await getDocs(baseQuery);
+    const nowMs = Date.now();
+    const posts = snap.docs
+      .map((s) => mapPostData(s.id, s.data()))
+      .filter((p) => isPostVisibleInFeed(p, nowMs));
+
+    return {
+      posts,
+      lastDoc: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+      hasMore: snap.docs.length === pageSize,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'posts');
+  }
+}
+
+export async function fetchSinglePost(postId: string): Promise<Post | null> {
+  const path = `posts/${postId}`;
+  try {
+    const snap = await getDoc(doc(db, 'posts', postId));
+    if (!snap.exists()) return null;
+    const post = mapPostData(snap.id, snap.data());
+    if (!isPostVisibleInFeed(post, Date.now())) {
+      return null;
+    }
+    return post;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function createPost(params: {
+  authorAlias: string;
+  content: string;
+  images: string[];
+  imageKeys: string[];
+  topics: string[];
+  retentionDays?: number;
+}): Promise<Post> {
+  const postRef = doc(collection(db, 'posts'));
+  const hasImages = params.images.length > 0;
+  const hasText = params.content.trim().length > 0;
+  const postType: PostType = !hasImages ? 'text' : hasText ? 'text_photo' : 'photo';
+  const hasExpiry = hasImages;
+
+  const retentionMs = Math.min(30, Math.max(1, params.retentionDays || 30)) * 24 * 60 * 60 * 1000;
+  const expiresDate = hasExpiry ? new Date(Date.now() + retentionMs) : null;
+
+  try {
+    await setDoc(postRef, {
+      postType,
+      hasExpiry,
+      authorAlias: params.authorAlias,
+      content: params.content,
+      images: params.images,
+      imageKeys: params.imageKeys,
+      topics: params.topics,
+      likesCount: 0,
+      dislikesCount: 0,
+      commentsCount: 0,
+      engagementScore: 0,
+      status: 'active',
+      createdAt: serverTimestamp(),
+      expiresAt: expiresDate ? Timestamp.fromDate(expiresDate) : null,
+    });
+
+    return {
+      id: postRef.id,
+      postType,
+      hasExpiry,
+      authorAlias: params.authorAlias,
+      content: params.content,
+      images: params.images,
+      imageKeys: params.imageKeys,
+      topics: params.topics,
+      likesCount: 0,
+      dislikesCount: 0,
+      commentsCount: 0,
+      engagementScore: 0,
+      status: 'active',
+      createdAt: new Date(),
+      expiresAt: expiresDate,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `posts/${postRef.id}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reactions (Server-Validated + Atomic Firestore Batch)
+// ---------------------------------------------------------------------------
+export async function fetchUserReaction(
+  postId: string,
+  voterId: string
+): Promise<ReactionType | null> {
+  const path = `posts/${postId}/reactions/${voterId}`;
+  try {
+    const snap = await getDoc(doc(db, 'posts', postId, 'reactions', voterId));
+    if (!snap.exists()) return null;
+    const t = snap.data()?.type;
+    return t === 'like' || t === 'dislike' ? t : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function togglePostReaction(params: {
+  postId: string;
+  voterId: string;
+  currentReaction: ReactionType | null;
+  clickedReaction: ReactionType;
+}): Promise<{
+  nextReaction: ReactionType | null;
+  likesDelta: number;
+  dislikesDelta: number;
+}> {
+  const nextReaction: ReactionType | null =
+    params.currentReaction === params.clickedReaction ? null : params.clickedReaction;
+
+  const valRes = await fetch('/api/reactions/validate', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      postId: params.postId,
+      nextType: nextReaction ?? 'none',
+    }),
+  });
+
+  const valData = (await valRes.json()) as { ok?: boolean; voterId?: string; error?: string };
+  if (!valRes.ok || !valData.ok) {
+    throw new Error(valData.error || 'Reaction could not be validated.');
+  }
+
+  const effectiveVoterId = valData.voterId || params.voterId;
+  const likesDelta =
+    (nextReaction === 'like' ? 1 : 0) - (params.currentReaction === 'like' ? 1 : 0);
+  const dislikesDelta =
+    (nextReaction === 'dislike' ? 1 : 0) - (params.currentReaction === 'dislike' ? 1 : 0);
+  const scoreDelta = likesDelta * 2 + dislikesDelta;
+
+  const postRef = doc(db, 'posts', params.postId);
+  const reactionRef = doc(db, 'posts', params.postId, 'reactions', effectiveVoterId);
+
+  try {
+    const batch = writeBatch(db);
+    if (nextReaction === null) {
+      batch.delete(reactionRef);
+    } else {
+      batch.set(reactionRef, {
+        type: nextReaction,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.update(postRef, {
+      likesCount: increment(likesDelta),
+      dislikesCount: increment(dislikesDelta),
+      engagementScore: increment(scoreDelta),
+    });
+    await batch.commit();
+    return { nextReaction, likesDelta, dislikesDelta };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `posts/${params.postId}/reactions`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Comments & Threaded Replies
+// ---------------------------------------------------------------------------
+export async function fetchPostComments(postId: string): Promise<CommentItem[]> {
+  const path = `posts/${postId}/comments`;
+  try {
+    const q = query(
+      collection(db, 'posts', postId, 'comments'),
+      where('createdAt', '>=', EPOCH_FLOOR),
+      orderBy('createdAt', 'asc'),
+      limit(150)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map(mapCommentDoc);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createComment(params: {
+  postId: string;
+  parentCommentId: string;
+  authorAlias: string;
+  content: string;
+  postExpiresAt: Date | null;
+}): Promise<CommentItem> {
+  const commentRef = doc(collection(db, 'posts', params.postId, 'comments'));
+  const postRef = doc(db, 'posts', params.postId);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(commentRef, {
+      postId: params.postId,
+      parentCommentId: params.parentCommentId,
+      authorAlias: params.authorAlias,
+      content: params.content,
+      isRemoved: false,
+      createdAt: serverTimestamp(),
+      expiresAt: params.postExpiresAt ? Timestamp.fromDate(params.postExpiresAt) : null,
+    });
+    batch.update(postRef, {
+      commentsCount: increment(1),
+      engagementScore: increment(3),
+    });
+    await batch.commit();
+
+    return {
+      id: commentRef.id,
+      postId: params.postId,
+      parentCommentId: params.parentCommentId,
+      authorAlias: params.authorAlias,
+      content: params.content,
+      isRemoved: false,
+      createdAt: new Date(),
+      expiresAt: params.postExpiresAt,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `posts/${params.postId}/comments/${commentRef.id}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Abuse Reporting
+// ---------------------------------------------------------------------------
+export async function submitReport(params: {
+  targetType: 'post' | 'comment';
+  targetId: string;
+  postId: string;
+  reason: ReportReason;
+  details: string;
+}): Promise<void> {
+  const reportRef = doc(collection(db, 'reports'));
+  try {
+    await setDoc(reportRef, {
+      targetType: params.targetType,
+      targetId: params.targetId,
+      postId: params.postId,
+      reason: params.reason,
+      details: params.details.trim().slice(0, 500),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `reports/${reportRef.id}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Community Statistics
+// ---------------------------------------------------------------------------
+export async function fetchCommunityStats(): Promise<{ activePostsCount: number }> {
+  try {
+    const q = query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR));
+    const countSnap = await getCountFromServer(q);
+    return { activePostsCount: countSnap.data().count };
+  } catch {
+    return { activePostsCount: 0 };
+  }
+}

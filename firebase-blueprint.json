@@ -1,0 +1,254 @@
+{
+  "entities": {
+    "Post": {
+      "title": "Post",
+      "description": "An anonymous social post. Text-only posts remain permanently (hasExpiry: false, expiresAt: null). Posts with at least one image expire 30 days after publication.",
+      "type": "object",
+      "properties": {
+        "postType": {
+          "type": "string",
+          "enum": ["text", "photo", "text_photo"],
+          "description": "Explicit post classification determining retention behavior."
+        },
+        "hasExpiry": {
+          "type": "boolean",
+          "description": "False for permanent text-only posts; true for photo and text+photo posts."
+        },
+        "authorAlias": {
+          "type": "string",
+          "description": "Randomly generated anonymous identity label (e.g., Unknown Voice #482).",
+          "minLength": 3,
+          "maxLength": 48
+        },
+        "content": {
+          "type": "string",
+          "description": "Post text body (empty only for photo-only posts).",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "images": {
+          "type": "array",
+          "description": "Up to 3 public Supabase Storage URLs from bucket darkmonastalks-images."
+        },
+        "imageKeys": {
+          "type": "array",
+          "description": "Up to 3 Supabase Storage object paths corresponding to uploaded images."
+        },
+        "topics": {
+          "type": "array",
+          "description": "Up to 5 extracted hashtag topics for trending discovery."
+        },
+        "likesCount": {
+          "type": "integer",
+          "description": "Total like reactions."
+        },
+        "dislikesCount": {
+          "type": "integer",
+          "description": "Total dislike reactions."
+        },
+        "commentsCount": {
+          "type": "integer",
+          "description": "Total active comments and replies on this post."
+        },
+        "engagementScore": {
+          "type": "number",
+          "description": "Computed engagement score for Popular feed sorting."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "removed"],
+          "description": "Moderation status of the post."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the post was published."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Null for permanent text-only posts; 30 days after publication for posts containing images."
+        }
+      },
+      "required": [
+        "postType",
+        "hasExpiry",
+        "authorAlias",
+        "content",
+        "images",
+        "imageKeys",
+        "topics",
+        "likesCount",
+        "dislikesCount",
+        "commentsCount",
+        "engagementScore",
+        "status",
+        "createdAt",
+        "expiresAt"
+      ]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "An anonymous comment or threaded reply under a post.",
+      "type": "object",
+      "properties": {
+        "postId": {
+          "type": "string",
+          "description": "Parent post document ID.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "parentCommentId": {
+          "type": "string",
+          "description": "Empty string for top-level comments, or parent comment ID for threaded replies.",
+          "maxLength": 128
+        },
+        "authorAlias": {
+          "type": "string",
+          "description": "Anonymous display identity for this comment.",
+          "minLength": 3,
+          "maxLength": 48
+        },
+        "content": {
+          "type": "string",
+          "description": "Comment text body.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "isRemoved": {
+          "type": "boolean",
+          "description": "True if removed by moderation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the comment was created."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Null for comments on text-only posts; matches parent post expiration for photo posts."
+        }
+      },
+      "required": [
+        "postId",
+        "parentCommentId",
+        "authorAlias",
+        "content",
+        "isRemoved",
+        "createdAt",
+        "expiresAt"
+      ]
+    },
+    "Reaction": {
+      "title": "Reaction",
+      "description": "Single-voter reaction document keyed by signed voter ID to prevent duplicate reactions.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["like", "dislike"],
+          "description": "Reaction type."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest reaction state."
+        }
+      },
+      "required": ["type", "updatedAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Visitor abuse or moderation report for a post or comment.",
+      "type": "object",
+      "properties": {
+        "targetType": {
+          "type": "string",
+          "enum": ["post", "comment"],
+          "description": "Type of reported content."
+        },
+        "targetId": {
+          "type": "string",
+          "description": "ID of the reported post or comment.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "postId": {
+          "type": "string",
+          "description": "ID of the parent post.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["harassment", "hate_speech", "doxxing", "spam", "nsfw", "other"],
+          "description": "Report category."
+        },
+        "details": {
+          "type": "string",
+          "description": "Optional reporter context.",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "reviewed", "dismissed", "action_taken"],
+          "description": "Moderation workflow status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when report was submitted."
+        }
+      },
+      "required": ["targetType", "targetId", "postId", "reason", "details", "status", "createdAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator record stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "super_admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Unified feed posts. Text-only posts are permanent; photo posts expire after 30 days."
+    },
+    "/posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Comments and threaded replies belonging to a post."
+    },
+    "/posts/{postId}/reactions/{voterId}": {
+      "schema": { "$ref": "#/entities/Reaction" },
+      "description": "One reaction document per voterId per post to prevent duplicate reactions."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Abuse reports readable and manageable exclusively by administrators."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Administrator allowlist records."
+    }
+  }
+}
