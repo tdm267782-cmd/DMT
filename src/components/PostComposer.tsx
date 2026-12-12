@@ -22,7 +22,7 @@ export function PostComposer({
   onPostCreated,
   inputRef,
 }: PostComposerProps) {
-  const [alias, setAlias] = useState<string>(() => generateAnonymousAlias());
+  const [authorName, setAuthorName] = useState<string>('');
   const [content, setContent] = useState('');
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -95,13 +95,6 @@ export function PostComposer({
       return;
     }
 
-    if (pendingImages.length > 0 && !storageConfigured) {
-      setErrorMsg(
-        'Image uploads require Supabase Storage configuration (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY). Remove the images to publish a permanent text-only post, or configure Supabase.'
-      );
-      return;
-    }
-
     setIsSubmitting(true);
     try {
       const uploadedUrls: string[] = [];
@@ -120,8 +113,9 @@ export function PostComposer({
         maxLength: maxLen,
       });
 
+      const resolvedAuthor = authorName.trim().slice(0, 36) || 'Anonymous';
       const created = await createPost({
-        authorAlias: alias,
+        authorAlias: resolvedAuthor,
         content: validated.sanitized,
         images: uploadedUrls,
         imageKeys: uploadedKeys,
@@ -132,7 +126,6 @@ export function PostComposer({
       pendingImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
       setPendingImages([]);
       setContent('');
-      setAlias(generateAnonymousAlias());
       onPostCreated(created);
     } catch (err) {
       setErrorMsg(getReadableErrorMessage(err, 'Unable to publish post.'));
@@ -148,23 +141,44 @@ export function PostComposer({
     >
       <div className="crimson-hairline" />
       <form onSubmit={handlePublish} className="p-4 sm:p-5 space-y-3.5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA] min-w-0">
-            <span>Posting as</span>
-            <span className="font-semibold text-zinc-900 dark:text-[#F5F5F5] truncate">
-              {alias}
-            </span>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA] flex-1 min-w-[200px]">
+            <label htmlFor="composer-author-name" className="whitespace-nowrap shrink-0">
+              Posting as
+            </label>
+            <input
+              id="composer-author-name"
+              type="text"
+              value={authorName}
+              onChange={(e) => setAuthorName(e.target.value)}
+              placeholder="Anonymous"
+              maxLength={36}
+              disabled={isSubmitting}
+              className="flex-1 min-w-0 max-w-[240px] h-8 rounded-lg bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-2.5 text-xs font-semibold text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
+            />
           </div>
-          <button
-            type="button"
-            onClick={() => setAlias(generateAnonymousAlias())}
-            disabled={isSubmitting}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] transition-colors py-1.5 px-2.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#202020] whitespace-nowrap shrink-0"
-            title="Generate a different anonymous identity"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            New Alias
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {authorName.trim() !== '' && (
+              <button
+                type="button"
+                onClick={() => setAuthorName('')}
+                disabled={isSubmitting}
+                className="text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white py-1.5 px-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#202020] whitespace-nowrap"
+              >
+                Use Anonymous
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setAuthorName(generateAnonymousAlias())}
+              disabled={isSubmitting}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] transition-colors py-1.5 px-2.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#202020] whitespace-nowrap shrink-0"
+              title="Generate a random anonymous alias"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Random Alias
+            </button>
+          </div>
         </div>
 
         <textarea

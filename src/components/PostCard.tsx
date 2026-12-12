@@ -1,31 +1,49 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Check, Flag, ImageOff, MessageSquare, Share2, ExternalLink } from 'lucide-react';
+import {
+  Check,
+  ExternalLink,
+  Flag,
+  ImageOff,
+  Loader2,
+  MessageSquare,
+  Pencil,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { Post, ReactionType } from '../types';
 import { formatRelativeTime, formatRetentionLabel } from '../lib/identity';
 import {
+  deleteOwnPost,
+  editOwnPost,
   ensureVoterId,
   fetchUserReaction,
   getReadableErrorMessage,
   togglePostReaction,
+  validateContentOnServer,
 } from '../lib/api';
 import { CommentSection } from './CommentSection';
 
 interface PostCardProps {
   post: Post;
   voterId: string;
+  canManage?: boolean;
   defaultExpandComments?: boolean;
   onTopicClick?: (topic: string) => void;
   onPostUpdated: (updated: Post) => void;
+  onPostDeleted?: (postId: string) => void;
   onReportTarget: (target: { targetType: 'post' | 'comment'; targetId: string; postId: string }) => void;
 }
 
 export function PostCard({
   post,
   voterId,
+  canManage = false,
   defaultExpandComments = false,
   onTopicClick,
   onPostUpdated,
+  onPostDeleted,
   onReportTarget,
 }: PostCardProps) {
   const [userReaction, setUserReaction] = useState<ReactionType | null>(null);
@@ -35,6 +53,17 @@ export function PostCard({
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<number, boolean>>({});
+
+  const [isEditing, setIsEditing] = useState(false);
+  const [editText, setEditText] = useState(post.content);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [manageError, setManageError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditText(post.content);
+  }, [post.content]);
 
   useEffect(() => {
     if (!voterId) return;
@@ -81,6 +110,53 @@ export function PostCard({
     }
   }
 
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (savingEdit) return;
+    setManageError(null);
+
+    const trimmed = editText.trim();
+    if (post.images.length === 0 && !trimmed) {
+      setManageError('Text-only posts cannot be empty.');
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const validated = await validateContentOnServer({
+        kind: 'post',
+        content: trimmed,
+        images: post.images,
+        maxLength: 2000,
+      });
+
+      const updated = await editOwnPost({
+        post,
+        nextContent: validated.sanitized,
+        nextTopics: validated.topics,
+      });
+      onPostUpdated(updated);
+      setIsEditing(false);
+    } catch (err) {
+      setManageError(getReadableErrorMessage(err, 'Unable to update post.'));
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (deleting) return;
+    setDeleting(true);
+    setManageError(null);
+    try {
+      await deleteOwnPost(post);
+      onPostDeleted?.(post.id);
+    } catch (err) {
+      setManageError(getReadableErrorMessage(err, 'Unable to delete post.'));
+      setDeleting(false);
+    }
+  }
+
   async function handleShare() {
     const shareUrl = `${window.location.origin}/post/${post.id}`;
     try {
@@ -108,7 +184,7 @@ export function PostCard({
   return (
     <article className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-[#B91C1C]/40 transition-colors shadow-sm dark:shadow-[0_12px_28px_-16px_rgba(0,0,0,0.85)] overflow-hidden">
       <div className="p-4 sm:p-5 space-y-3.5">
-        {/* Header Metadata (Unboxed typography per Zero-Pill rules) */}
+        {/* Header Metadata */}
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-[#A1A1AA]">
@@ -126,10 +202,45 @@ export function PostCard({
               <span className="font-mono-tabular whitespace-nowrap">
                 {formatRetentionLabel(post.expiresAt, post.hasExpiry)}
               </span>
+              {post.isEdited && !post.content && (
+                <span className="text-[11px] text-zinc-400 dark:text-zinc-500 whitespace-nowrap">
+                  (edited)
+                </span>
+              )}
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {canManage && !confirmingDelete && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditing((v) => !v);
+                    setEditText(post.content);
+                    setManageError(null);
+                  }}
+                  aria-label="Edit post"
+                  title="Edit post"
+                  className="p-2 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-[#F5F5F5] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingDelete(true);
+                    setIsEditing(false);
+                    setManageError(null);
+                  }}
+                  aria-label="Delete post"
+                  title="Delete post"
+                  className="p-2 rounded-lg text-zinc-400 hover:text-[#EF4444] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
             <Link
               to={`/post/${post.id}`}
               aria-label="Open post page"
@@ -152,11 +263,91 @@ export function PostCard({
           </div>
         </div>
 
-        {/* Post Content */}
-        {post.content && (
-          <div className="text-[15px] leading-relaxed text-zinc-800 dark:text-[#F5F5F5] whitespace-pre-wrap break-words">
-            {post.content}
+        {/* Inline Delete Confirmation */}
+        {confirmingDelete && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/30 px-3.5 py-2.5 text-xs">
+            <span className="font-medium text-red-700 dark:text-red-300">
+              Delete this post permanently?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(false)}
+                disabled={deleting}
+                className="px-2.5 py-1 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10 font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={deleting}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white font-semibold disabled:opacity-50"
+              >
+                {deleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Confirm Delete
+              </button>
+            </div>
           </div>
+        )}
+
+        {/* Inline Edit Form or Post Content */}
+        {isEditing ? (
+          <form onSubmit={handleSaveEdit} className="space-y-2.5">
+            <textarea
+              value={editText}
+              onChange={(e) => setEditText(e.target.value)}
+              rows={3}
+              maxLength={2000}
+              disabled={savingEdit}
+              placeholder={post.images.length > 0 ? 'Optional caption...' : 'Edit your post...'}
+              className="w-full resize-y min-h-[80px] rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3 py-2.5 text-sm text-zinc-900 dark:text-[#F5F5F5] focus:outline-none focus:border-[#B91C1C]"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsEditing(false);
+                  setEditText(post.content);
+                  setManageError(null);
+                }}
+                disabled={savingEdit}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]"
+              >
+                <X className="w-3.5 h-3.5" />
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit || (post.images.length === 0 && !editText.trim())}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {savingEdit ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                Save Changes
+              </button>
+            </div>
+          </form>
+        ) : (
+          post.content && (
+            <div className="text-[15px] leading-relaxed text-zinc-800 dark:text-[#F5F5F5] whitespace-pre-wrap break-words">
+              {post.content}
+              {post.isEdited && (
+                <span className="ml-1.5 text-[11px] font-normal text-zinc-400 dark:text-zinc-500">
+                  (edited)
+                </span>
+              )}
+            </div>
+          )
+        )}
+
+        {manageError && (
+          <p className="text-xs text-red-600 dark:text-red-400" role="alert">
+            {manageError}
+          </p>
         )}
 
         {/* Topic Links */}

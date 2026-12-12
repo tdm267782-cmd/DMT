@@ -101,6 +101,39 @@ export async function compressImageToWebP(file: File): Promise<PendingImage> {
   };
 }
 
+async function uploadViaRelay(
+  objectKey: string,
+  image: PendingImage
+): Promise<{ publicUrl: string; objectKey: string }> {
+  const relayRes = await fetch('/api/uploads/relay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': image.mimeType,
+      'X-Object-Key': objectKey,
+    },
+    body: image.blob,
+  });
+
+  let relayData: { ok?: boolean; publicUrl?: string; objectKey?: string; error?: string } | null = null;
+  try {
+    const raw = await relayRes.text();
+    relayData = raw ? JSON.parse(raw) : null;
+  } catch {
+    relayData = null;
+  }
+
+  if (!relayRes.ok || !relayData?.ok || !relayData.publicUrl) {
+    throw new Error(
+      relayData?.error || `Server image relay failed (${relayRes.status}).`
+    );
+  }
+
+  return {
+    publicUrl: relayData.publicUrl,
+    objectKey: relayData.objectKey || objectKey,
+  };
+}
+
 export async function uploadPendingImageToSupabase(image: PendingImage): Promise<{
   publicUrl: string;
   objectKey: string;
@@ -119,6 +152,8 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
     bucket?: string;
     objectKey?: string;
     publicUrl?: string;
+    supabaseUrl?: string;
+    supabaseAnonKey?: string;
     token?: string;
     signedUrl?: string;
     error?: string;
@@ -138,69 +173,81 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
     );
   }
 
-  const supabase = getSupabaseClient();
+  const supabase = getSupabaseClient(prepData.supabaseUrl, prepData.supabaseAnonKey);
   const bucketName = prepData.bucket || SUPABASE_BUCKET;
 
-  if (prepData.mode === 'signed' && prepData.token && supabase) {
+  try {
+    if (prepData.mode === 'signed' && prepData.token && supabase) {
+      const { error } = await supabase.storage
+        .from(bucketName)
+        .uploadToSignedUrl(prepData.objectKey, prepData.token, image.blob, {
+          contentType: image.mimeType,
+        });
+
+      if (!error) {
+        return {
+          publicUrl: prepData.publicUrl,
+          objectKey: prepData.objectKey,
+        };
+      }
+
+      if (!/failed to fetch|network|fetch/i.test(error.message || '')) {
+        throw new Error(error.message || 'Failed to upload image to Supabase Storage.');
+      }
+      return await uploadViaRelay(prepData.objectKey, image);
+    }
+
+    if (prepData.mode === 'signed' && prepData.signedUrl) {
+      const putRes = await fetch(prepData.signedUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': image.mimeType,
+        },
+        body: image.blob,
+      });
+      if (putRes.ok) {
+        return {
+          publicUrl: prepData.publicUrl,
+          objectKey: prepData.objectKey,
+        };
+      }
+      return await uploadViaRelay(prepData.objectKey, image);
+    }
+
+    if (!supabase) {
+      return await uploadViaRelay(prepData.objectKey, image);
+    }
+
     const { error } = await supabase.storage
       .from(bucketName)
-      .uploadToSignedUrl(prepData.objectKey, prepData.token, image.blob, {
+      .upload(prepData.objectKey, image.blob, {
         contentType: image.mimeType,
+        cacheControl: '2592000',
+        upsert: false,
       });
 
-    if (error) {
-      throw new Error(error.message || 'Failed to upload image to Supabase Storage.');
+    if (!error) {
+      return {
+        publicUrl: prepData.publicUrl,
+        objectKey: prepData.objectKey,
+      };
     }
 
-    return {
-      publicUrl: prepData.publicUrl,
-      objectKey: prepData.objectKey,
-    };
-  }
-
-  if (prepData.mode === 'signed' && prepData.signedUrl) {
-    const putRes = await fetch(prepData.signedUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': image.mimeType,
-      },
-      body: image.blob,
-    });
-    if (!putRes.ok) {
-      throw new Error('Failed to transfer image to Supabase Storage.');
-    }
-    return {
-      publicUrl: prepData.publicUrl,
-      objectKey: prepData.objectKey,
-    };
-  }
-
-  if (!supabase) {
-    throw new Error(
-      'Supabase client is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
-    );
-  }
-
-  const { error } = await supabase.storage
-    .from(bucketName)
-    .upload(prepData.objectKey, image.blob, {
-      contentType: image.mimeType,
-      cacheControl: '2592000',
-      upsert: false,
-    });
-
-  if (error) {
     const rawMsg = error.message || 'Failed to upload image to Supabase Storage.';
+    if (/failed to fetch|network|load failed/i.test(rawMsg)) {
+      return await uploadViaRelay(prepData.objectKey, image);
+    }
     if (/bucket|not found|row-level security|policy|unauthorized/i.test(rawMsg)) {
       throw new Error(
         `Supabase Storage rejected the upload (${rawMsg}). Run supabase/storage_policies.sql in your Supabase SQL Editor so the "darkmonastalks-images" bucket and upload policy exist.`
       );
     }
     throw new Error(rawMsg);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+      return await uploadViaRelay(prepData.objectKey, image);
+    }
+    throw err;
   }
-
-  return {
-    publicUrl: prepData.publicUrl,
-    objectKey: prepData.objectKey,
-  };
 }

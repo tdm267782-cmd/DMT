@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import 'dotenv/config';
 import express from 'express';
 import {
@@ -5,6 +6,7 @@ import {
   generateVoterId,
   getClientIp,
   hashIp,
+  loadFirebaseConfig,
   parseCookie,
   setVoterCookie,
   signVoterId,
@@ -14,11 +16,13 @@ import {
   verifySignedVoterToken,
 } from './security.ts';
 import {
+  deleteSupabaseImages,
   ensureSupabaseBucket,
   isSupabaseStorageConfigured,
   isValidPublicSupabaseUrl,
   MAX_IMAGE_BYTES,
   prepareSupabaseImageUpload,
+  relayUploadToSupabase,
 } from './supabase.ts';
 import { runExpiredPostsCleanup } from './cleanup.ts';
 
@@ -191,6 +195,13 @@ export function createApiApp(): express.Express {
       res.json(prepared);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'UPLOAD_PREP_FAILED';
+      if (msg === 'INVALID_SUPABASE_URL') {
+        res.status(400).json({
+          error:
+            'Invalid VITE_SUPABASE_URL. Use your Supabase Project URL (e.g., https://your-project.supabase.co).',
+        });
+        return;
+      }
       if (msg === 'INVALID_MIME_TYPE') {
         res.status(400).json({ error: 'Only WebP, JPEG, and PNG images are permitted.' });
         return;
@@ -201,6 +212,82 @@ export function createApiApp(): express.Express {
       }
       res.status(500).json({ error: 'Unable to prepare image upload.' });
     }
+  });
+
+  // Same-origin binary relay fallback when direct browser -> Supabase fetch fails (e.g., DNS/CORS)
+  app.post(
+    '/api/uploads/relay',
+    express.raw({ type: ['image/webp', 'image/jpeg', 'image/png'], limit: '2100kb' }),
+    async (req, res) => {
+      const ip = getClientIp(req);
+      const limitCheck = checkRateLimit('upload', hashIp(ip), 20, 15 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          error: `Upload rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      if (!bucketInitialized) {
+        bucketInitialized = true;
+        await ensureSupabaseBucket();
+      }
+
+      const contentType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const objectKey = String(req.headers['x-object-key'] || '').trim();
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+      const result = await relayUploadToSupabase({ objectKey, contentType, buffer });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error || 'Relay upload failed.' });
+        return;
+      }
+      res.json({ ok: true, objectKey, publicUrl: result.publicUrl });
+    }
+  );
+
+  // Author media cleanup when deleting a photo post
+  app.post('/api/posts/delete-media', async (req, res) => {
+    const postId = typeof req.body?.postId === 'string' ? req.body.postId : '';
+    const authorSecret = typeof req.body?.authorSecret === 'string' ? req.body.authorSecret : '';
+    const imageKeys = Array.isArray(req.body?.imageKeys) ? req.body.imageKeys : [];
+
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId) || authorSecret.length < 16 || imageKeys.length === 0) {
+      res.json({ ok: true, deleted: 0 });
+      return;
+    }
+
+    const cfg = loadFirebaseConfig() as { projectId?: string; firestoreDatabaseId?: string; apiKey?: string } | null;
+    if (!cfg?.projectId || !cfg?.apiKey) {
+      res.json({ ok: true, deleted: 0 });
+      return;
+    }
+
+    const dbId = cfg.firestoreDatabaseId || '(default)';
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/posts/${encodeURIComponent(postId)}?key=${encodeURIComponent(cfg.apiKey)}`;
+    const docRes = await fetch(docUrl);
+    if (!docRes.ok) {
+      res.json({ ok: true, deleted: 0 });
+      return;
+    }
+    const docJson = (await docRes.json()) as {
+      fields?: { authorKeyHash?: { stringValue?: string } };
+    };
+    const expectedHash = docJson.fields?.authorKeyHash?.stringValue || '';
+    const providedHash = crypto.createHash('sha256').update(authorSecret).digest('hex');
+    if (
+      expectedHash.length !== 64 ||
+      !crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(providedHash))
+    ) {
+      res.status(403).json({ error: 'Author ownership verification failed.' });
+      return;
+    }
+
+    const delRes = await deleteSupabaseImages(imageKeys.map(String));
+    res.json({ ok: true, deleted: delRes.deleted });
   });
 
   // Scheduled 30-Day Photo Post Expiration Cleanup (supports POST and Vercel Cron GET)

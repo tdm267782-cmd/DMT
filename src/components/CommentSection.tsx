@@ -25,7 +25,7 @@ export function CommentSection({
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [commentText, setCommentText] = useState('');
-  const [alias, setAlias] = useState(() => generateAnonymousAlias());
+  const [authorName, setAuthorName] = useState('');
   const [replyingTo, setReplyingTo] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -78,10 +78,11 @@ export function CommentSection({
         maxLength: 1000,
       });
 
+      const resolvedName = authorName.trim().slice(0, 36) || 'Anonymous';
       const created = await createComment({
         postId,
         parentCommentId,
-        authorAlias: parentCommentId ? generateAnonymousAlias() : alias,
+        authorAlias: resolvedName,
         content: validated.sanitized,
         postExpiresAt,
       });
@@ -92,7 +93,6 @@ export function CommentSection({
         setReplyingTo(null);
       } else {
         setCommentText('');
-        setAlias(generateAnonymousAlias());
       }
       onCommentAdded();
     } catch (err) {
@@ -105,11 +105,27 @@ export function CommentSection({
   return (
     <div className="border-t border-zinc-200 dark:border-white/[0.06] bg-zinc-50/70 dark:bg-[#111111] px-4 sm:px-5 py-4 space-y-4">
       <form onSubmit={(e) => handleSubmit(e, '')} className="space-y-2">
-        <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-[#A1A1AA]">
-          <span>
-            Commenting as{' '}
-            <strong className="font-medium text-zinc-800 dark:text-[#F5F5F5]">{alias}</strong>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span>Commenting as</span>
+            <input
+              type="text"
+              value={authorName}
+              onChange={(e) => setAuthorName(e.target.value)}
+              placeholder="Anonymous"
+              maxLength={36}
+              disabled={submitting}
+              className="w-36 sm:w-44 h-7 rounded-lg bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-2 text-xs font-medium text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
+            />
+            <button
+              type="button"
+              onClick={() => setAuthorName(generateAnonymousAlias())}
+              disabled={submitting}
+              className="text-[11px] text-zinc-500 hover:text-[#B91C1C] dark:hover:text-[#EF4444] whitespace-nowrap"
+            >
+              Random
+            </button>
+          </div>
           <span className="font-mono-tabular">{commentText.length}/1000</span>
         </div>
         <div className="flex gap-2">

@@ -60,11 +60,14 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'postType', 'hasExpiry', 'authorAlias', 'content', 'images', 'imageKeys',
           'topics', 'likesCount', 'dislikesCount', 'commentsCount', 'engagementScore',
-          'status', 'createdAt', 'expiresAt'
+          'status', 'createdAt', 'expiresAt', 'authorKeyHash', 'isEdited', 'editedAt'
         ])
         && data.postType is string && data.postType in ['text', 'photo', 'text_photo']
         && data.hasExpiry is bool
-        && data.authorAlias is string && data.authorAlias.size() >= 3 && data.authorAlias.size() <= 48
+        && data.authorAlias is string && data.authorAlias.size() >= 1 && data.authorAlias.size() <= 48
+        && (!('authorKeyHash' in data) || (data.authorKeyHash is string && data.authorKeyHash.size() == 64))
+        && (!('isEdited' in data) || data.isEdited is bool)
+        && (!('editedAt' in data) || data.editedAt == null || data.editedAt is timestamp)
         && data.content is string && data.content.size() <= 2000
         && data.images is list && data.images.size() <= 3
         && (data.images.size() == 0 || (data.images[0] is string && data.images[0].size() <= 512))
@@ -99,6 +102,10 @@ service cloud.firestore {
 
     function isValidNewPost(data) {
       return isValidPostShape(data)
+        && data.keys().hasAll(['authorKeyHash', 'isEdited', 'editedAt'])
+        && data.authorKeyHash is string && data.authorKeyHash.size() == 64
+        && data.isEdited == false
+        && data.editedAt == null
         && data.likesCount == 0
         && data.dislikesCount == 0
         && data.commentsCount == 0
@@ -114,6 +121,38 @@ service cloud.firestore {
             && data.expiresAt <= request.time + duration.value(31, 'd')
           )
         );
+    }
+
+    function isPostAuthorAfter(postId) {
+      return 'authorKeyHash' in existing()
+        && existing().authorKeyHash is string
+        && existing().authorKeyHash.size() == 64
+        && existsAfter(/databases/$(database)/documents/posts/$(postId)/ownership/proof)
+        && getAfter(/databases/$(database)/documents/posts/$(postId)/ownership/proof).data.ts == request.time
+        && hashing.sha256(
+             getAfter(/databases/$(database)/documents/posts/$(postId)/ownership/proof).data.secret.toUtf8()
+           ).toHexString().lower() == existing().authorKeyHash;
+    }
+
+    function isValidAuthorEdit(postId) {
+      let keys = incoming().diff(existing()).affectedKeys();
+      return isPostUnexpired(existing())
+        && isPostAuthorAfter(postId)
+        && keys.hasOnly(['content', 'topics', 'postType', 'isEdited', 'editedAt'])
+        && incoming().isEdited == true
+        && incoming().editedAt == request.time
+        && incoming().hasExpiry == existing().hasExpiry
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().authorAlias == existing().authorAlias
+        && incoming().authorKeyHash == existing().authorKeyHash
+        && incoming().images == existing().images
+        && incoming().imageKeys == existing().imageKeys
+        && incoming().likesCount == existing().likesCount
+        && incoming().dislikesCount == existing().dislikesCount
+        && incoming().commentsCount == existing().commentsCount
+        && incoming().engagementScore == existing().engagementScore
+        && incoming().status == existing().status;
     }
 
     function isValidCounterUpdate() {
@@ -134,7 +173,10 @@ service cloud.firestore {
         && incoming().expiresAt == existing().expiresAt
         && incoming().authorAlias == existing().authorAlias
         && incoming().content == existing().content
-        && incoming().status == existing().status;
+        && incoming().status == existing().status
+        && (!('authorKeyHash' in existing()) || incoming().authorKeyHash == existing().authorKeyHash)
+        && (!('isEdited' in existing()) || incoming().isEdited == existing().isEdited)
+        && (!('editedAt' in existing()) || incoming().editedAt == existing().editedAt);
     }
 
     function isValidComment(data, postId) {
@@ -148,7 +190,7 @@ service cloud.firestore {
         ])
         && data.postId is string && data.postId == postId
         && data.parentCommentId is string && data.parentCommentId.size() <= 128
-        && data.authorAlias is string && data.authorAlias.size() >= 3 && data.authorAlias.size() <= 48
+        && data.authorAlias is string && data.authorAlias.size() >= 1 && data.authorAlias.size() <= 48
         && data.content is string && data.content.size() >= 1 && data.content.size() <= 1000
         && data.isRemoved is bool
         && data.createdAt is timestamp
@@ -194,13 +236,27 @@ service cloud.firestore {
       allow get: if isValidId(postId) && (resource.data.status == 'active' || isAdmin());
       allow list: if (resource.data.createdAt >= timestamp.date(2020, 1, 1)
         || resource.data.engagementScore >= 0
+        || resource.data.authorKeyHash is string
         || (resource.data.hasExpiry == true && resource.data.expiresAt <= request.time))
         || isAdmin();
       allow create: if isValidId(postId) && isValidNewPost(incoming());
       allow update: if isValidId(postId) && isValidPostShape(incoming()) && (
-        isAdmin() || isValidCounterUpdate()
+        isAdmin() || isValidCounterUpdate() || isValidAuthorEdit(postId)
       );
-      allow delete: if isValidId(postId) && isAdmin();
+      allow delete: if isValidId(postId) && (isAdmin() || isPostAuthorAfter(postId));
+
+      match /ownership/{docId} {
+        allow read: if false;
+        allow create, update: if isValidId(postId)
+          && docId == 'proof'
+          && incoming().keys().hasAll(['secret', 'ts'])
+          && incoming().keys().hasOnly(['secret', 'ts'])
+          && incoming().secret is string
+          && incoming().secret.size() >= 16
+          && incoming().secret.size() <= 128
+          && incoming().ts == request.time;
+        allow delete: if isAdmin();
+      }
 
       match /comments/{commentId} {
         allow get: if isValidId(postId) && isValidId(commentId) && (resource.data.isRemoved == false || isAdmin());

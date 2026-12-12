@@ -10,24 +10,33 @@ const ALLOWED_MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
 };
 
-function getSupabaseUrl(): string {
-  return (
-    process.env.SUPABASE_URL?.trim() ||
-    process.env.VITE_SUPABASE_URL?.trim() ||
-    ''
-  ).replace(/\/+$/, '');
+function stripWrappingQuotes(val: string): string {
+  return val.trim().replace(/^["']+|["']+$/g, '').trim();
 }
 
-function getSupabaseAnonKey(): string {
-  return (
-    process.env.SUPABASE_ANON_KEY?.trim() ||
-    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
-    ''
+export function getSupabaseUrl(): string {
+  let raw = stripWrappingQuotes(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+  ).replace(/\/+$/, '');
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw)) {
+    raw = `https://${raw}`;
+  }
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getSupabaseAnonKey(): string {
+  return stripWrappingQuotes(
+    process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || ''
   );
 }
 
 function getSupabaseServiceRoleKey(): string {
-  return process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  return stripWrappingQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
 }
 
 export function isSupabaseStorageConfigured(): boolean {
@@ -76,12 +85,18 @@ export async function prepareSupabaseImageUpload(params: {
   bucket: string;
   objectKey: string;
   publicUrl: string;
+  supabaseUrl: string;
+  supabaseAnonKey?: string;
   token?: string;
   signedUrl?: string;
 }> {
   const supabaseUrl = getSupabaseUrl();
+  const anonKey = getSupabaseAnonKey();
   if (!supabaseUrl || !isSupabaseStorageConfigured()) {
     throw new Error('SUPABASE_NOT_CONFIGURED');
+  }
+  if (supabaseUrl.includes('supabase.com/dashboard')) {
+    throw new Error('INVALID_SUPABASE_URL');
   }
 
   const ext = ALLOWED_MIME_TO_EXT[params.contentType];
@@ -118,6 +133,8 @@ export async function prepareSupabaseImageUpload(params: {
       bucket: SUPABASE_BUCKET,
       objectKey,
       publicUrl,
+      supabaseUrl,
+      supabaseAnonKey: anonKey || undefined,
       token: data.token,
       signedUrl: data.signedUrl,
     };
@@ -128,6 +145,59 @@ export async function prepareSupabaseImageUpload(params: {
     bucket: SUPABASE_BUCKET,
     objectKey,
     publicUrl,
+    supabaseUrl,
+    supabaseAnonKey: anonKey || undefined,
+  };
+}
+
+export async function relayUploadToSupabase(params: {
+  objectKey: string;
+  contentType: string;
+  buffer: Buffer;
+}): Promise<{ ok: boolean; status: number; publicUrl?: string; error?: string }> {
+  const supabaseUrl = getSupabaseUrl();
+  const authKey = getSupabaseServiceRoleKey() || getSupabaseAnonKey();
+  if (!supabaseUrl || !authKey) {
+    return { ok: false, status: 503, error: 'Supabase Storage is not configured.' };
+  }
+  if (!ALLOWED_MIME_TO_EXT[params.contentType]) {
+    return { ok: false, status: 400, error: 'Only WebP, JPEG, and PNG images are permitted.' };
+  }
+  if (!/^posts\/\d{4}-\d{2}\/[0-9a-f-]{36}\.(webp|jpg|png)$/i.test(params.objectKey)) {
+    return { ok: false, status: 400, error: 'Invalid upload object key.' };
+  }
+  if (params.buffer.length === 0 || params.buffer.length > MAX_IMAGE_BYTES) {
+    return { ok: false, status: 400, error: 'Compressed image must be 2 MB or smaller.' };
+  }
+
+  const endpoint = `${supabaseUrl}/storage/v1/object/${SUPABASE_BUCKET}/${params.objectKey}`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      apikey: authKey,
+      Authorization: `Bearer ${authKey}`,
+      'Content-Type': params.contentType,
+      'Cache-Control': '2592000',
+      'x-upsert': 'false',
+    },
+    body: new Uint8Array(params.buffer),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    return {
+      ok: false,
+      status: res.status >= 400 && res.status < 500 ? res.status : 502,
+      error:
+        errText ||
+        `Supabase Storage upload failed (${res.status}). Ensure bucket "${SUPABASE_BUCKET}" and storage_policies.sql are configured.`,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    publicUrl: `${supabaseUrl}/storage/v1/object/public/${SUPABASE_BUCKET}/${params.objectKey}`,
   };
 }
 

@@ -18,6 +18,7 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { getAuthorKeyHash, getOrCreateAuthorSecret } from './identity';
 import type {
   CommentItem,
   FeedSort,
@@ -59,7 +60,10 @@ function mapPostData(id: string, d: DocumentData): Post {
     id,
     postType,
     hasExpiry,
-    authorAlias: String(d.authorAlias || 'Unknown Voice #000'),
+    authorAlias: String(d.authorAlias || 'Anonymous'),
+    authorKeyHash: typeof d.authorKeyHash === 'string' ? d.authorKeyHash : undefined,
+    isEdited: Boolean(d.isEdited),
+    editedAt: d.editedAt instanceof Timestamp ? d.editedAt.toDate() : null,
     content,
     images,
     imageKeys: Array.isArray(d.imageKeys) ? d.imageKeys.map(String) : [],
@@ -252,6 +256,25 @@ export async function fetchSinglePost(postId: string): Promise<Post | null> {
   }
 }
 
+export async function fetchMyPosts(authorKeyHash: string): Promise<Post[]> {
+  if (!authorKeyHash) return [];
+  try {
+    const q = query(
+      collection(db, 'posts'),
+      where('authorKeyHash', '==', authorKeyHash),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const nowMs = Date.now();
+    return snap.docs
+      .map((s) => mapPostData(s.id, s.data()))
+      .filter((p) => isPostVisibleInFeed(p, nowMs))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'posts');
+  }
+}
+
 export async function createPost(params: {
   authorAlias: string;
   content: string;
@@ -265,6 +288,8 @@ export async function createPost(params: {
   const hasText = params.content.trim().length > 0;
   const postType: PostType = !hasImages ? 'text' : hasText ? 'text_photo' : 'photo';
   const hasExpiry = hasImages;
+  const authorKeyHash = await getAuthorKeyHash();
+  const cleanAlias = params.authorAlias.trim().slice(0, 48) || 'Anonymous';
 
   const retentionMs = Math.min(30, Math.max(1, params.retentionDays || 30)) * 24 * 60 * 60 * 1000;
   const expiresDate = hasExpiry ? new Date(Date.now() + retentionMs) : null;
@@ -273,7 +298,10 @@ export async function createPost(params: {
     await setDoc(postRef, {
       postType,
       hasExpiry,
-      authorAlias: params.authorAlias,
+      authorAlias: cleanAlias,
+      authorKeyHash,
+      isEdited: false,
+      editedAt: null,
       content: params.content,
       images: params.images,
       imageKeys: params.imageKeys,
@@ -291,7 +319,10 @@ export async function createPost(params: {
       id: postRef.id,
       postType,
       hasExpiry,
-      authorAlias: params.authorAlias,
+      authorAlias: cleanAlias,
+      authorKeyHash,
+      isEdited: false,
+      editedAt: null,
       content: params.content,
       images: params.images,
       imageKeys: params.imageKeys,
@@ -306,6 +337,82 @@ export async function createPost(params: {
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `posts/${postRef.id}`);
+  }
+}
+
+export async function editOwnPost(params: {
+  post: Post;
+  nextContent: string;
+  nextTopics: string[];
+}): Promise<Post> {
+  const authorSecret = getOrCreateAuthorSecret();
+  const hasImages = params.post.images.length > 0;
+  const hasText = params.nextContent.trim().length > 0;
+  const nextPostType: PostType = !hasImages ? 'text' : hasText ? 'text_photo' : 'photo';
+
+  const postRef = doc(db, 'posts', params.post.id);
+  const proofRef = doc(db, 'posts', params.post.id, 'ownership', 'proof');
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(proofRef, {
+      secret: authorSecret,
+      ts: serverTimestamp(),
+    });
+    batch.update(postRef, {
+      content: params.nextContent,
+      topics: params.nextTopics,
+      postType: nextPostType,
+      isEdited: true,
+      editedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      ...params.post,
+      content: params.nextContent,
+      topics: params.nextTopics,
+      postType: nextPostType,
+      isEdited: true,
+      editedAt: new Date(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `posts/${params.post.id}`);
+  }
+}
+
+export async function deleteOwnPost(post: Post): Promise<void> {
+  const authorSecret = getOrCreateAuthorSecret();
+
+  if (post.imageKeys.length > 0) {
+    try {
+      await fetch('/api/posts/delete-media', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          postId: post.id,
+          authorSecret,
+          imageKeys: post.imageKeys,
+        }),
+      });
+    } catch {
+      // Best-effort storage cleanup; still delete the Firestore post record
+    }
+  }
+
+  const postRef = doc(db, 'posts', post.id);
+  const proofRef = doc(db, 'posts', post.id, 'ownership', 'proof');
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(proofRef, {
+      secret: authorSecret,
+      ts: serverTimestamp(),
+    });
+    batch.delete(postRef);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `posts/${post.id}`);
   }
 }
 

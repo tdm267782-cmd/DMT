@@ -16,9 +16,24 @@
         },
         "authorAlias": {
           "type": "string",
-          "description": "Randomly generated anonymous identity label (e.g., Unknown Voice #482).",
-          "minLength": 3,
+          "description": "Display name chosen by the author (defaults to Anonymous or generated alias).",
+          "minLength": 1,
           "maxLength": 48
+        },
+        "authorKeyHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the author's browser secret for anonymous edit/delete ownership.",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "isEdited": {
+          "type": "boolean",
+          "description": "True if the author edited the post after publication."
+        },
+        "editedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest author edit, or null."
         },
         "content": {
           "type": "string",
@@ -74,6 +89,9 @@
         "postType",
         "hasExpiry",
         "authorAlias",
+        "authorKeyHash",
+        "isEdited",
+        "editedAt",
         "content",
         "images",
         "imageKeys",

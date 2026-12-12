@@ -14,15 +14,17 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import type { FeedSort, Post } from '../types';
+import type { FeedSort, FeedTab, Post } from '../types';
 import {
   DEFAULT_MODERATION_SETTINGS,
   ensureVoterId,
   fetchCommunityStats,
+  fetchMyPosts,
   fetchPostsPage,
   fetchServerHealth,
   fetchSinglePost,
 } from '../lib/api';
+import { getAuthorKeyHash } from '../lib/identity';
 import { isSupabaseClientConfigured } from '../lib/supabaseClient';
 import { testFirestoreConnection } from '../lib/firebase';
 import { BrandLogo } from './BrandLogo';
@@ -40,7 +42,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const { postId } = useParams<{ postId?: string }>();
   const navigate = useNavigate();
 
-  const [sort, setSort] = useState<FeedSort>('newest');
+  const [activeTab, setActiveTab] = useState<FeedTab>('newest');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
 
@@ -49,6 +51,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [hasMore, setHasMore] = useState(false);
   const [loadingFeed, setLoadingFeed] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+
+  const [myPosts, setMyPosts] = useState<Post[]>([]);
+  const [loadingMyPosts, setLoadingMyPosts] = useState(false);
+  const [authorKeyHash, setAuthorKeyHash] = useState('');
 
   const [singlePost, setSinglePost] = useState<Post | null>(null);
   const [singleLoading, setSingleLoading] = useState(false);
@@ -70,6 +76,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   useEffect(() => {
     void testFirestoreConnection();
     void ensureVoterId().then(setVoterId);
+    void getAuthorKeyHash().then(setAuthorKeyHash);
     void fetchServerHealth().then((h) => {
       if (h.ok) setStorageConfigured(h.storageConfigured || isSupabaseClientConfigured());
     });
@@ -91,11 +98,30 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }, []);
 
-  useEffect(() => {
-    if (!postId) {
-      void loadFeed(sort);
+  const loadMyPosts = useCallback(async (hash: string) => {
+    if (!hash) return;
+    setLoadingMyPosts(true);
+    try {
+      const mine = await fetchMyPosts(hash);
+      setMyPosts(mine);
+    } catch {
+      // keep existing local list if network momentarily fails
+    } finally {
+      setLoadingMyPosts(false);
     }
-  }, [postId, sort, loadFeed]);
+  }, []);
+
+  useEffect(() => {
+    if (!postId && (activeTab === 'newest' || activeTab === 'popular')) {
+      void loadFeed(activeTab);
+    }
+  }, [postId, activeTab, loadFeed]);
+
+  useEffect(() => {
+    if (!postId && activeTab === 'write' && authorKeyHash) {
+      void loadMyPosts(authorKeyHash);
+    }
+  }, [postId, activeTab, authorKeyHash, loadMyPosts]);
 
   useEffect(() => {
     if (!postId) {
@@ -120,10 +146,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   }, [postId]);
 
   async function handleLoadMore() {
-    if (!lastDoc || loadingMore) return;
+    if (!lastDoc || loadingMore || activeTab === 'write') return;
     setLoadingMore(true);
     try {
-      const res = await fetchPostsPage({ sort, lastDoc, pageSize: 12 });
+      const res = await fetchPostsPage({ sort: activeTab, lastDoc, pageSize: 12 });
       setPosts((prev) => {
         const seen = new Set(prev.map((p) => p.id));
         return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
@@ -150,22 +176,38 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     });
   }, [posts, searchQuery, selectedTopic]);
 
-  function focusComposer() {
+  function openWriteTab() {
+    setActiveTab('write');
+    setSelectedTopic(null);
     if (postId) {
       navigate('/');
-      setTimeout(() => {
-        composerTextareaRef.current?.focus();
-      }, 150);
+      setTimeout(() => composerTextareaRef.current?.focus(), 150);
     } else {
       window.scrollTo({ top: 0, behavior: 'smooth' });
-      composerTextareaRef.current?.focus();
+      setTimeout(() => composerTextareaRef.current?.focus(), 100);
     }
   }
 
   function handleTopicSelection(topic: string | null) {
     setSelectedTopic(topic);
     setMobileInfoOpen(false);
+    if (activeTab === 'write') setActiveTab('newest');
     if (postId) navigate('/');
+  }
+
+  function handlePostUpdated(updated: Post) {
+    setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setMyPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    if (singlePost?.id === updated.id) setSinglePost(updated);
+  }
+
+  function handlePostDeleted(deletedId: string) {
+    setPosts((prev) => prev.filter((p) => p.id !== deletedId));
+    setMyPosts((prev) => prev.filter((p) => p.id !== deletedId));
+    setActivePostsCount((c) => Math.max(0, c - 1));
+    if (singlePost?.id === deletedId) {
+      navigate('/');
+    }
   }
 
   return (
@@ -212,43 +254,53 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 type="button"
                 onClick={() => {
                   setSelectedTopic(null);
-                  setSort('newest');
+                  setActiveTab('newest');
                   if (postId) navigate('/');
                 }}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  !postId && sort === 'newest' && !selectedTopic
+                  !postId && activeTab === 'newest' && !selectedTopic
                     ? 'bg-[#B91C1C] text-white'
                     : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
                 }`}
               >
                 <Sparkles className="w-4 h-4 shrink-0" />
-                <span>Newest Feed</span>
+                <span>Newest</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => {
                   setSelectedTopic(null);
-                  setSort('popular');
+                  setActiveTab('popular');
                   if (postId) navigate('/');
                 }}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  !postId && sort === 'popular' && !selectedTopic
+                  !postId && activeTab === 'popular' && !selectedTopic
                     ? 'bg-[#B91C1C] text-white'
                     : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
                 }`}
               >
                 <Flame className="w-4 h-4 shrink-0" />
-                <span>Popular Feed</span>
+                <span>Popular</span>
               </button>
 
               <button
                 type="button"
-                onClick={focusComposer}
-                className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+                onClick={openWriteTab}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  !postId && activeTab === 'write'
+                    ? 'bg-[#B91C1C] text-white'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
+                }`}
               >
-                <PenSquare className="w-4 h-4 shrink-0 text-[#B91C1C] dark:text-[#EF4444]" />
-                <span>Write Post</span>
+                <PenSquare
+                  className={`w-4 h-4 shrink-0 ${
+                    !postId && activeTab === 'write'
+                      ? 'text-white'
+                      : 'text-[#B91C1C] dark:text-[#EF4444]'
+                  }`}
+                />
+                <span>Write a Post</span>
               </button>
             </nav>
           </div>
@@ -288,16 +340,18 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <PostCard
                   post={singlePost}
                   voterId={voterId}
+                  canManage={Boolean(authorKeyHash && singlePost.authorKeyHash === authorKeyHash)}
                   defaultExpandComments={true}
                   onTopicClick={handleTopicSelection}
-                  onPostUpdated={(updated) => setSinglePost(updated)}
+                  onPostUpdated={handlePostUpdated}
+                  onPostDeleted={handlePostDeleted}
                   onReportTarget={(target) => setReportTarget(target)}
                 />
               ) : (
                 <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-3">
                   <h2 className="text-base font-semibold">Post unavailable</h2>
                   <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                    This photo post may have expired after 30 days or been removed by moderation.
+                    This post may have been deleted or expired after 30 days.
                   </p>
                   <Link
                     to="/"
@@ -310,31 +364,35 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             </div>
           ) : (
             <>
-              {/* Search & Feed Sort Bar */}
+              {/* Feed Tabs & Search Bar */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                <div className="relative flex-1 min-w-0">
-                  <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search posts, aliases, or #topics..."
-                    className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] pl-10 pr-4 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C]"
-                  />
-                </div>
+                {activeTab !== 'write' && (
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search posts, names, or #topics..."
+                      className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] pl-10 pr-4 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C]"
+                    />
+                  </div>
+                )}
 
                 <div
                   role="tablist"
-                  aria-label="Feed sort"
-                  className="grid grid-cols-2 p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shrink-0"
+                  aria-label="Feed navigation tabs"
+                  className={`grid grid-cols-3 p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shrink-0 ${
+                    activeTab === 'write' ? 'w-full' : ''
+                  }`}
                 >
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={sort === 'newest'}
-                    onClick={() => setSort('newest')}
-                    className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      sort === 'newest'
+                    aria-selected={activeTab === 'newest'}
+                    onClick={() => setActiveTab('newest')}
+                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      activeTab === 'newest'
                         ? 'bg-[#B91C1C] text-white shadow-sm'
                         : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
                     }`}
@@ -344,104 +402,174 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={sort === 'popular'}
-                    onClick={() => setSort('popular')}
-                    className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      sort === 'popular'
+                    aria-selected={activeTab === 'popular'}
+                    onClick={() => setActiveTab('popular')}
+                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      activeTab === 'popular'
                         ? 'bg-[#B91C1C] text-white shadow-sm'
                         : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
                     }`}
                   >
                     Popular
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'write'}
+                    onClick={openWriteTab}
+                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      activeTab === 'write'
+                        ? 'bg-[#B91C1C] text-white shadow-sm'
+                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Write a Post
+                  </button>
                 </div>
               </div>
 
-              {/* Post Composer */}
-              <PostComposer
-                settings={DEFAULT_MODERATION_SETTINGS}
-                storageConfigured={storageConfigured}
-                inputRef={composerTextareaRef}
-                onPostCreated={(created) => {
-                  setPosts((prev) => [created, ...prev]);
-                  setActivePostsCount((c) => c + 1);
-                }}
-              />
+              {/* Write a Post Tab: Composer + Author's Own Posts (Edit / Delete) */}
+              {activeTab === 'write' ? (
+                <div className="space-y-6">
+                  <PostComposer
+                    settings={DEFAULT_MODERATION_SETTINGS}
+                    storageConfigured={storageConfigured}
+                    inputRef={composerTextareaRef}
+                    onPostCreated={(created) => {
+                      setPosts((prev) => [created, ...prev]);
+                      setMyPosts((prev) => [created, ...prev]);
+                      setActivePostsCount((c) => c + 1);
+                    }}
+                  />
 
-              {selectedTopic && (
-                <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#B91C1C]/10 border border-[#B91C1C]/30 text-xs">
-                  <span>
-                    Filtering feed by <strong className="text-[#EF4444]">#{selectedTopic}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedTopic(null)}
-                    className="font-semibold text-[#B91C1C] dark:text-[#EF4444] hover:underline"
-                  >
-                    Clear filter
-                  </button>
-                </div>
-              )}
-
-              {feedError && (
-                <div className="rounded-xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/30 p-3.5 text-xs text-red-700 dark:text-red-300">
-                  {feedError}
-                </div>
-              )}
-
-              {/* Feed Stream */}
-              {loadingFeed ? (
-                <div className="space-y-4" aria-label="Loading feed">
-                  {[0, 1, 2].map((i) => (
-                    <div
-                      key={i}
-                      className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-3"
-                    >
-                      <div className="h-4 w-40 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
-                      <div className="h-4 w-full rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
-                      <div className="h-4 w-4/5 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
-                      <div className="h-8 w-52 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse pt-2" />
+                  <section aria-label="Your published posts" className="space-y-3">
+                    <div className="flex items-center justify-between px-1">
+                      <h2 className="text-sm font-semibold tracking-wide text-zinc-900 dark:text-[#F5F5F5]">
+                        Your Posts
+                      </h2>
+                      <span className="text-xs font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
+                        {myPosts.length} {myPosts.length === 1 ? 'post' : 'posts'}
+                      </span>
                     </div>
-                  ))}
-                </div>
-              ) : displayedPosts.length === 0 ? (
-                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-2">
-                  <p className="text-sm font-medium">No posts match your view yet.</p>
-                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                    {searchQuery || selectedTopic
-                      ? 'Try clearing your search or topic filter.'
-                      : 'Publish the first anonymous post above to start the unified feed.'}
-                  </p>
+
+                    {loadingMyPosts ? (
+                      <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-6 flex items-center justify-center gap-2 text-xs text-zinc-500">
+                        <Loader2 className="w-4 h-4 animate-spin text-[#B91C1C]" />
+                        <span>Loading your posts...</span>
+                      </div>
+                    ) : myPosts.length === 0 ? (
+                      <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-7 text-center space-y-1.5">
+                        <p className="text-sm font-medium">You haven&apos;t published any posts yet.</p>
+                        <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                          Posts you publish from this browser appear here so you can edit or delete them anytime.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {myPosts.map((post) => (
+                          <PostCard
+                            key={post.id}
+                            post={post}
+                            voterId={voterId}
+                            canManage={true}
+                            onTopicClick={handleTopicSelection}
+                            onPostUpdated={handlePostUpdated}
+                            onPostDeleted={handlePostDeleted}
+                            onReportTarget={(target) => setReportTarget(target)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
                 </div>
               ) : (
-                <div className="space-y-4">
-                  {displayedPosts.map((post) => (
-                    <PostCard
-                      key={post.id}
-                      post={post}
-                      voterId={voterId}
-                      onTopicClick={handleTopicSelection}
-                      onPostUpdated={(updated) =>
-                        setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-                      }
-                      onReportTarget={(target) => setReportTarget(target)}
-                    />
-                  ))}
-
-                  {hasMore && !searchQuery && !selectedTopic && (
-                    <div className="flex justify-center pt-2">
+                <>
+                  {selectedTopic && (
+                    <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#B91C1C]/10 border border-[#B91C1C]/30 text-xs">
+                      <span>
+                        Filtering feed by <strong className="text-[#EF4444]">#{selectedTopic}</strong>
+                      </span>
                       <button
                         type="button"
-                        onClick={handleLoadMore}
-                        disabled={loadingMore}
-                        className="min-h-[44px] px-6 rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-[#B91C1C] text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                        onClick={() => setSelectedTopic(null)}
+                        className="font-semibold text-[#B91C1C] dark:text-[#EF4444] hover:underline"
                       >
-                        {loadingMore && <Loader2 className="w-4 h-4 animate-spin text-[#EF4444]" />}
-                        <span>{loadingMore ? 'Loading more...' : 'Load Older Posts'}</span>
+                        Clear filter
                       </button>
                     </div>
                   )}
-                </div>
+
+                  {feedError && (
+                    <div className="rounded-xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/30 p-3.5 text-xs text-red-700 dark:text-red-300">
+                      {feedError}
+                    </div>
+                  )}
+
+                  {/* Feed Stream (Newest / Popular — no composer) */}
+                  {loadingFeed ? (
+                    <div className="space-y-4" aria-label="Loading feed">
+                      {[0, 1, 2].map((i) => (
+                        <div
+                          key={i}
+                          className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-3"
+                        >
+                          <div className="h-4 w-40 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                          <div className="h-4 w-full rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                          <div className="h-4 w-4/5 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse" />
+                          <div className="h-8 w-52 rounded bg-zinc-200 dark:bg-[#202020] animate-pulse pt-2" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : displayedPosts.length === 0 ? (
+                    <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-3">
+                      <p className="text-sm font-medium">No posts match your view yet.</p>
+                      <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                        {searchQuery || selectedTopic
+                          ? 'Try clearing your search or topic filter.'
+                          : 'Switch to Write a Post to publish the first post.'}
+                      </p>
+                      {!searchQuery && !selectedTopic && (
+                        <button
+                          type="button"
+                          onClick={openWriteTab}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold"
+                        >
+                          <PenSquare className="w-3.5 h-3.5" />
+                          Write a Post
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {displayedPosts.map((post) => (
+                        <PostCard
+                          key={post.id}
+                          post={post}
+                          voterId={voterId}
+                          canManage={Boolean(authorKeyHash && post.authorKeyHash === authorKeyHash)}
+                          onTopicClick={handleTopicSelection}
+                          onPostUpdated={handlePostUpdated}
+                          onPostDeleted={handlePostDeleted}
+                          onReportTarget={(target) => setReportTarget(target)}
+                        />
+                      ))}
+
+                      {hasMore && !searchQuery && !selectedTopic && (
+                        <div className="flex justify-center pt-2">
+                          <button
+                            type="button"
+                            onClick={handleLoadMore}
+                            disabled={loadingMore}
+                            className="min-h-[44px] px-6 rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-[#B91C1C] text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                          >
+                            {loadingMore && <Loader2 className="w-4 h-4 animate-spin text-[#EF4444]" />}
+                            <span>{loadingMore ? 'Loading more...' : 'Load Older Posts'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}
@@ -467,12 +595,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <button
           type="button"
           onClick={() => {
-            setSort('newest');
+            setActiveTab('newest');
             setSelectedTopic(null);
             if (postId) navigate('/');
           }}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-            !postId && sort === 'newest'
+            !postId && activeTab === 'newest'
               ? 'text-[#B91C1C] dark:text-[#EF4444]'
               : 'text-zinc-500 dark:text-[#A1A1AA]'
           }`}
@@ -484,12 +612,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <button
           type="button"
           onClick={() => {
-            setSort('popular');
+            setActiveTab('popular');
             setSelectedTopic(null);
             if (postId) navigate('/');
           }}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-            !postId && sort === 'popular'
+            !postId && activeTab === 'popular'
               ? 'text-[#B91C1C] dark:text-[#EF4444]'
               : 'text-zinc-500 dark:text-[#A1A1AA]'
           }`}
@@ -500,11 +628,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
         <button
           type="button"
-          onClick={focusComposer}
-          className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-500 dark:text-[#A1A1AA]"
+          onClick={openWriteTab}
+          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+            !postId && activeTab === 'write'
+              ? 'text-[#B91C1C] dark:text-[#EF4444]'
+              : 'text-zinc-500 dark:text-[#A1A1AA]'
+          }`}
         >
           <PenSquare className="w-5 h-5 text-[#B91C1C] dark:text-[#EF4444]" />
-          <span>Post</span>
+          <span className="whitespace-nowrap">Write a Post</span>
         </button>
 
         <button

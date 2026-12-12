@@ -72,3 +72,23 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+const AUTHOR_SECRET_STORAGE_KEY = 'dm_author_secret';
+
+export function getOrCreateAuthorSecret(): string {
+  let secret = localStorage.getItem(AUTHOR_SECRET_STORAGE_KEY) || '';
+  if (secret.length < 16) {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    secret = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(AUTHOR_SECRET_STORAGE_KEY, secret);
+  }
+  return secret;
+}
+
+export async function getAuthorKeyHash(): Promise<string> {
+  const secret = getOrCreateAuthorSecret();
+  const data = new TextEncoder().encode(secret);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}

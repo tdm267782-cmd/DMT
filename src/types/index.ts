@@ -1,4 +1,5 @@
 export type FeedSort = 'newest' | 'popular';
+export type FeedTab = 'newest' | 'popular' | 'write';
 export type ReactionType = 'like' | 'dislike';
 export type PostType = 'text' | 'photo' | 'text_photo';
 export type ReportReason =
@@ -14,6 +15,9 @@ export interface Post {
   postType: PostType;
   hasExpiry: boolean;
   authorAlias: string;
+  authorKeyHash?: string;
+  isEdited?: boolean;
+  editedAt?: Date | null;
   content: string;
   images: string[];
   imageKeys: string[];
