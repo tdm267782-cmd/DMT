@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const SUPABASE_BUCKET = 'darkmonastalks-images';
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 250 * 1024;
 const VOTER_COOKIE_NAME = 'dm_voter_token';
 
 const ALLOWED_MIME_TO_EXT: Record<string, string> = {
@@ -471,7 +471,7 @@ function validateSiteConfigPayload(raw: Record<string, unknown>) {
   const logoRaw =
     typeof raw.logoUrl === 'string' && raw.logoUrl.trim().length > 0
       ? raw.logoUrl.trim().slice(0, 512)
-      : '/assets/aistudio/image_57aafede.png';
+      : '/assets/aistudio/logo.webp';
 
   if (!logoRaw.startsWith('/') && !logoRaw.startsWith('https://')) {
     return { ok: false as const, error: 'Logo URL must start with "/" or "https://".' };
@@ -553,15 +553,17 @@ function validateUserContent(
       error: `Content exceeds maximum length of ${options.maxLength} characters.`,
     };
   }
-  const urlMatches = sanitized.match(/https?:\/\/\S+/gi) || [];
-  if (urlMatches.length > 4) {
+  const urlMatches = sanitized.match(/(?:https?:\/\/|www\.)\S+/gi) || [];
+  if (urlMatches.length > 10) {
     return { ok: false, sanitized: '', topics: [], error: 'Too many links in a single submission.' };
   }
   if (/(.)\1{24,}/.test(sanitized)) {
     return { ok: false, sanitized: '', topics: [], error: 'Excessive repeated characters detected.' };
   }
-  const tagMatches = sanitized.match(/#([a-zA-Z0-9_]{2,24})/g) || [];
-  const topics = Array.from(new Set(tagMatches.map((t) => t.slice(1).toLowerCase()))).slice(0, 5);
+  const tagMatches = sanitized.match(/(?:^|\s)#([a-zA-Z0-9_]{2,24})/g) || [];
+  const topics = Array.from(
+    new Set(tagMatches.map((t) => t.trim().slice(1).toLowerCase()))
+  ).slice(0, 5);
   return { ok: true, sanitized, topics };
 }
 
@@ -755,7 +757,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         return;
       }
       if (!Number.isFinite(contentLength) || contentLength <= 0 || contentLength > MAX_IMAGE_BYTES) {
-        sendJson(res, 400, { error: 'Compressed image must be 2 MB or smaller.' });
+        sendJson(res, 400, { error: 'Compressed image must be 250 KB or smaller.' });
         return;
       }
 
@@ -864,7 +866,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
       const fileBuf = await readRawBody(req, MAX_IMAGE_BYTES + 1024);
       if (fileBuf.length === 0 || fileBuf.length > MAX_IMAGE_BYTES) {
-        sendJson(res, 400, { error: 'Compressed image must be 2 MB or smaller.' });
+        sendJson(res, 400, { error: 'Compressed image must be 250 KB or smaller.' });
         return;
       }
 

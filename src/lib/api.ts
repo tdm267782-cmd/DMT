@@ -48,7 +48,7 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
     'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
   siteName: 'DARK MONASTALKS',
   siteSubtitle: 'SINCE 2026',
-  logoUrl: '/assets/aistudio/image_57aafede.png',
+  logoUrl: '/assets/aistudio/logo.webp',
   communityDescription:
     'An anonymous confession and campus discussion wall. Speak freely without an account.',
   announcementBanner: '',
@@ -160,16 +160,16 @@ export async function fetchServerHealth(): Promise<{
   try {
     const res = await fetch('/api/health');
     if (!res.ok) {
-      return { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+      return { ok: false, storageConfigured: false, maxImageBytes: 250 * 1024 };
     }
     const data = await parseJsonSafely<{
       ok: boolean;
       storageConfigured: boolean;
       maxImageBytes: number;
     }>(res);
-    return data || { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+    return data || { ok: false, storageConfigured: false, maxImageBytes: 250 * 1024 };
   } catch {
-    return { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+    return { ok: false, storageConfigured: false, maxImageBytes: 250 * 1024 };
   }
 }
 

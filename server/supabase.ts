@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 export const SUPABASE_BUCKET = 'darkmonastalks-images';
-export const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB compressed image limit
+export const MAX_IMAGE_BYTES = 250 * 1024; // 250 KB compressed image limit
 
 const ALLOWED_MIME_TO_EXT: Record<string, string> = {
   'image/webp': 'webp',
@@ -167,7 +167,7 @@ export async function relayUploadToSupabase(params: {
     return { ok: false, status: 400, error: 'Invalid upload object key.' };
   }
   if (params.buffer.length === 0 || params.buffer.length > MAX_IMAGE_BYTES) {
-    return { ok: false, status: 400, error: 'Compressed image must be 2 MB or smaller.' };
+    return { ok: false, status: 400, error: 'Compressed image must be 250 KB or smaller.' };
   }
 
   const endpoint = `${supabaseUrl}/storage/v1/object/${SUPABASE_BUCKET}/${params.objectKey}`;

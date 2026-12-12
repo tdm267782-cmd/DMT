@@ -2,8 +2,10 @@ import type { PendingImage } from '../types';
 import { getSupabaseClient, SUPABASE_BUCKET } from './supabaseClient';
 
 export const MAX_IMAGES_PER_POST = 3;
-export const MAX_COMPRESSED_BYTES = 2 * 1024 * 1024;
-const MAX_DIMENSION_PX = 1600;
+export const MAX_COMPRESSED_BYTES = 250 * 1024; // 250 KB compressed limit
+const DIMENSION_STEPS_PX = [1400, 1080, 820, 620, 460, 320];
+const WEBP_QUALITY_STEPS = [0.84, 0.72, 0.58, 0.44, 0.32, 0.22];
+const JPEG_QUALITY_STEPS = [0.8, 0.65, 0.5, 0.35, 0.24];
 
 const ALLOWED_INPUT_TYPES = new Set([
   'image/jpeg',
@@ -34,17 +36,12 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
   });
 }
 
-export async function compressImageToWebP(file: File): Promise<PendingImage> {
-  if (!ALLOWED_INPUT_TYPES.has(file.type)) {
-    throw new Error(`Unsupported image format for "${file.name}". Use JPEG, PNG, or WebP.`);
-  }
-
-  const img = await loadImageElement(file);
+function drawResizedCanvas(img: HTMLImageElement, maxDim: number): HTMLCanvasElement {
   let targetW = img.naturalWidth || img.width;
   let targetH = img.naturalHeight || img.height;
 
-  if (targetW > MAX_DIMENSION_PX || targetH > MAX_DIMENSION_PX) {
-    const ratio = Math.min(MAX_DIMENSION_PX / targetW, MAX_DIMENSION_PX / targetH);
+  if (targetW > maxDim || targetH > maxDim) {
+    const ratio = Math.min(maxDim / targetW, maxDim / targetH);
     targetW = Math.max(1, Math.round(targetW * ratio));
     targetH = Math.max(1, Math.round(targetH * ratio));
   }
@@ -56,29 +53,71 @@ export async function compressImageToWebP(file: File): Promise<PendingImage> {
   if (!ctx) {
     throw new Error('Canvas rendering context unavailable.');
   }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, targetW, targetH);
+  return canvas;
+}
+
+export async function compressImageToWebP(file: File): Promise<PendingImage> {
+  if (!ALLOWED_INPUT_TYPES.has(file.type)) {
+    throw new Error(`Unsupported image format for "${file.name}". Use JPEG, PNG, or WebP.`);
+  }
+
+  const img = await loadImageElement(file);
+  const naturalMax = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
+  const dimsToTry = Array.from(
+    new Set(DIMENSION_STEPS_PX.map((d) => Math.min(naturalMax, d)).filter((d) => d > 0))
+  ).sort((a, b) => b - a);
 
   let selectedBlob: Blob | null = null;
   let selectedMime = 'image/webp';
+  let smallestBlob: Blob | null = null;
+  let smallestMime = 'image/webp';
 
-  for (const quality of [0.85, 0.72, 0.58, 0.44]) {
-    const candidate = await canvasToBlob(canvas, 'image/webp', quality);
-    if (candidate && candidate.type === 'image/webp') {
-      selectedBlob = candidate;
-      selectedMime = 'image/webp';
-      if (candidate.size <= MAX_COMPRESSED_BYTES) break;
+  for (const maxDim of dimsToTry) {
+    const canvas = drawResizedCanvas(img, maxDim);
+
+    let webpSupported = true;
+    for (const quality of WEBP_QUALITY_STEPS) {
+      const candidate = await canvasToBlob(canvas, 'image/webp', quality);
+      if (!candidate || candidate.type !== 'image/webp') {
+        webpSupported = false;
+        break;
+      }
+      if (!smallestBlob || candidate.size < smallestBlob.size) {
+        smallestBlob = candidate;
+        smallestMime = 'image/webp';
+      }
+      if (candidate.size <= MAX_COMPRESSED_BYTES) {
+        selectedBlob = candidate;
+        selectedMime = 'image/webp';
+        break;
+      }
+    }
+    if (selectedBlob) break;
+
+    if (!webpSupported) {
+      for (const quality of JPEG_QUALITY_STEPS) {
+        const candidate = await canvasToBlob(canvas, 'image/jpeg', quality);
+        if (!candidate) continue;
+        if (!smallestBlob || candidate.size < smallestBlob.size) {
+          smallestBlob = candidate;
+          smallestMime = 'image/jpeg';
+        }
+        if (candidate.size <= MAX_COMPRESSED_BYTES) {
+          selectedBlob = candidate;
+          selectedMime = 'image/jpeg';
+          break;
+        }
+      }
+      if (selectedBlob) break;
     }
   }
 
   if (!selectedBlob) {
-    for (const quality of [0.82, 0.65, 0.48]) {
-      const candidate = await canvasToBlob(canvas, 'image/jpeg', quality);
-      if (candidate) {
-        selectedBlob = candidate;
-        selectedMime = 'image/jpeg';
-        if (candidate.size <= MAX_COMPRESSED_BYTES) break;
-      }
-    }
+    selectedBlob = smallestBlob;
+    selectedMime = smallestMime;
   }
 
   if (!selectedBlob) {
@@ -86,7 +125,7 @@ export async function compressImageToWebP(file: File): Promise<PendingImage> {
   }
 
   if (selectedBlob.size > MAX_COMPRESSED_BYTES) {
-    throw new Error(`"${file.name}" still exceeds 2 MB after compression. Choose a smaller image.`);
+    throw new Error(`"${file.name}" still exceeds 250 KB after compression. Choose a smaller image.`);
   }
 
   const previewUrl = URL.createObjectURL(selectedBlob);

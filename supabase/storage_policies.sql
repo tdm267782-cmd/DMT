@@ -4,12 +4,12 @@ VALUES (
   'darkmonastalks-images',
   'darkmonastalks-images',
   true,
-  2097152, -- 2 MB max per compressed image
+  256000, -- 250 KB max per compressed image
   ARRAY['image/webp', 'image/jpeg', 'image/png']
 )
 ON CONFLICT (id) DO UPDATE SET
   public = true,
-  file_size_limit = 2097152,
+  file_size_limit = 256000,
   allowed_mime_types = ARRAY['image/webp', 'image/jpeg', 'image/png'];
 
 -- Make policy script idempotent
@@ -22,7 +22,7 @@ ON storage.objects FOR SELECT
 TO public
 USING (bucket_id = 'darkmonastalks-images');
 
--- Allow anonymous uploads strictly under posts/ prefix (up to 2 MB & valid MIME enforced by bucket)
+-- Allow anonymous uploads strictly under posts/ prefix (up to 250 KB & valid MIME enforced by bucket)
 -- Deletion is intentionally withheld from anon/authenticated clients so only backend service_role deletes expired images.
 CREATE POLICY "Controlled upload to darkmonastalks-images"
 ON storage.objects FOR INSERT

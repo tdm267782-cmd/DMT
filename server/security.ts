@@ -235,8 +235,8 @@ export function validateUserContent(
   }
 
   // Anti-spam checks: excessive URL count or single-character flooding
-  const urlMatches = sanitized.match(/https?:\/\/\S+/gi) || [];
-  if (urlMatches.length > 4) {
+  const urlMatches = sanitized.match(/(?:https?:\/\/|www\.)\S+/gi) || [];
+  if (urlMatches.length > 10) {
     return { ok: false, sanitized: '', topics: [], error: 'Too many links in a single submission.' };
   }
 
@@ -259,10 +259,10 @@ export function validateUserContent(
     }
   }
 
-  // Extract up to 5 clean hashtags
-  const tagMatches = sanitized.match(/#([a-zA-Z0-9_]{2,24})/g) || [];
+  // Extract up to 5 clean standalone hashtags (ignore URL fragments like https://example.com/#section)
+  const tagMatches = sanitized.match(/(?:^|\s)#([a-zA-Z0-9_]{2,24})/g) || [];
   const topics = Array.from(
-    new Set(tagMatches.map((tag) => tag.slice(1).toLowerCase()))
+    new Set(tagMatches.map((tag) => tag.trim().slice(1).toLowerCase()))
   ).slice(0, 5);
 
   return { ok: true, sanitized, topics };
@@ -555,7 +555,7 @@ export function validateSiteConfigPayload(
   const logoRaw =
     typeof raw.logoUrl === 'string' && raw.logoUrl.trim().length > 0
       ? raw.logoUrl.trim().slice(0, 512)
-      : '/assets/aistudio/image_57aafede.png';
+      : '/assets/aistudio/logo.webp';
 
   if (!logoRaw.startsWith('/') && !logoRaw.startsWith('https://')) {
     return { ok: false, error: 'Logo URL must start with "/" or "https://".' };

@@ -329,9 +329,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
     });
   }, [posts, postSearch]);
 
-  // -------------------------------------------------------------------------
-  // Unauthenticated View (/adminlogin Login or First-Run Setup)
-  // -------------------------------------------------------------------------
   if (!token) {
     return (
       <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] flex flex-col justify-center items-center px-4 py-10">
@@ -542,9 +539,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
     );
   }
 
-  // -------------------------------------------------------------------------
-  // Authenticated Admin Console
-  // -------------------------------------------------------------------------
   return (
     <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] pb-14">
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#0F0F0F]/90 backdrop-blur-md border-b border-zinc-200 dark:border-white/[0.08]">
@@ -629,7 +623,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
           </div>
         )}
 
-        {/* Section Tabs */}
         <div
           role="tablist"
           aria-label="Admin sections"
@@ -675,10 +668,8 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
           </div>
         ) : null}
 
-        {/* TAB 1: SITE & MAINTENANCE */}
         {activeTab === 'site' && !loadingConfig && (
           <div className="space-y-5">
-            {/* Maintenance Mode Card */}
             <section className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -726,7 +717,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
               </div>
             </section>
 
-            {/* Branding, Logo & Description Card */}
             <section className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4">
               <h2 className="text-sm font-semibold">Website Branding & Logo</h2>
 
@@ -777,7 +767,7 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
                       onChange={(e) =>
                         setConfigDraft((prev) => ({ ...prev, logoUrl: e.target.value }))
                       }
-                      placeholder="/assets/aistudio/image_57aafede.png or https://..."
+                      placeholder="/assets/aistudio/logo.webp or https://..."
                       className="w-full h-10 rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3 text-xs focus:outline-none focus:border-[#B91C1C]"
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -872,7 +862,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
           </div>
         )}
 
-        {/* TAB 2: POSTS & PINNING */}
         {activeTab === 'posts' && (
           <section className="space-y-4">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -935,7 +924,7 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
                             <span>{formatRelativeTime(post.createdAt)}</span>
                             <span>·</span>
                             <span className="font-mono-tabular">
-                              👍 {post.likesCount} · 🖕 {post.dislikesCount} · 💬 {post.commentsCount}
+                              Likes {post.likesCount} · Dislikes {post.dislikesCount} · Comments {post.commentsCount}
                             </span>
                           </div>
                           <div className="text-[11px] font-mono-tabular text-zinc-400">
@@ -1028,7 +1017,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
           </section>
         )}
 
-        {/* TAB 3: RULES & GUIDELINES */}
         {activeTab === 'rules' && (
           <section className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1123,7 +1111,9 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
             </div>
 
             <div className="space-y-3">
-              <div className="text-xs font-semibold">Community Guidelines ({configDraft.guidelines.length}/10)</div>
+              <div className="text-xs font-semibold">
+                Community Guidelines ({configDraft.guidelines.length}/10)
+              </div>
               <div className="space-y-2">
                 {configDraft.guidelines.map((line, index) => (
                   <div key={index} className="flex items-center gap-2">
@@ -1206,7 +1196,6 @@ export function AdminPage({ theme, onToggleTheme }: AdminPageProps) {
           </section>
         )}
 
-        {/* TAB 4: REPORTS QUEUE */}
         {activeTab === 'reports' && (
           <section className="space-y-3">
             {loadingReports ? (

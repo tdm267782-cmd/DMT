@@ -8,6 +8,7 @@ import {
   getReadableErrorMessage,
   validateContentOnServer,
 } from '../lib/api';
+import { RichTextWithLinks } from './RichTextWithLinks';
 
 interface CommentSectionProps {
   postId: string;
@@ -216,7 +217,7 @@ export function CommentSection({
                         : 'text-zinc-800 dark:text-zinc-200'
                     }`}
                   >
-                    {comment.content}
+                    {comment.isRemoved ? comment.content : <RichTextWithLinks text={comment.content} />}
                   </p>
                 </div>
 
@@ -280,7 +281,7 @@ export function CommentSection({
                               : 'text-zinc-800 dark:text-zinc-200'
                           }`}
                         >
-                          {reply.content}
+                          {reply.isRemoved ? reply.content : <RichTextWithLinks text={reply.content} />}
                         </p>
                       </div>
                     ))}

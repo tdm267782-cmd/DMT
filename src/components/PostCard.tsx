@@ -26,6 +26,7 @@ import {
 import { CommentSection } from './CommentSection';
 import { HeartLikeButton } from './HeartLikeButton';
 import { DislikeFingerButton } from './DislikeFingerButton';
+import { RichTextWithLinks } from './RichTextWithLinks';
 
 interface PostCardProps {
   post: Post;
@@ -336,7 +337,7 @@ export function PostCard({
         ) : (
           post.content && (
             <div className="text-[15px] leading-relaxed text-zinc-800 dark:text-[#F5F5F5] whitespace-pre-wrap break-words">
-              {post.content}
+              <RichTextWithLinks text={post.content} />
               {post.isEdited && (
                 <span className="ml-1.5 text-[11px] font-normal text-zinc-400 dark:text-zinc-500">
                   (edited)

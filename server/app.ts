@@ -216,7 +216,7 @@ export function createApiApp(): express.Express {
         return;
       }
       if (msg === 'INVALID_FILE_SIZE') {
-        res.status(400).json({ error: 'Compressed image must be 2 MB or smaller.' });
+        res.status(400).json({ error: 'Compressed image must be 250 KB or smaller.' });
         return;
       }
       res.status(500).json({ error: 'Unable to prepare image upload.' });
@@ -226,7 +226,7 @@ export function createApiApp(): express.Express {
   // Same-origin binary relay fallback when direct browser -> Supabase fetch fails (e.g., DNS/CORS)
   app.post(
     '/api/uploads/relay',
-    express.raw({ type: ['image/webp', 'image/jpeg', 'image/png'], limit: '2100kb' }),
+    express.raw({ type: ['image/webp', 'image/jpeg', 'image/png'], limit: '300kb' }),
     async (req, res) => {
       const ip = getClientIp(req);
       const limitCheck = checkRateLimit('upload', hashIp(ip), 20, 15 * 60 * 1000);
