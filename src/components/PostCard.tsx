@@ -3,7 +3,12 @@ import { Link } from 'react-router-dom';
 import { Check, Flag, ImageOff, MessageSquare, Share2, ExternalLink } from 'lucide-react';
 import type { Post, ReactionType } from '../types';
 import { formatRelativeTime, formatRetentionLabel } from '../lib/identity';
-import { fetchUserReaction, getReadableErrorMessage, togglePostReaction } from '../lib/api';
+import {
+  ensureVoterId,
+  fetchUserReaction,
+  getReadableErrorMessage,
+  togglePostReaction,
+} from '../lib/api';
 import { CommentSection } from './CommentSection';
 
 interface PostCardProps {
@@ -47,14 +52,15 @@ export function PostCard({
   }, [post.id, voterId]);
 
   async function handleReaction(type: ReactionType) {
-    if (reacting || !voterId) return;
+    if (reacting) return;
     setReacting(true);
     setReactionError(null);
 
     try {
+      const activeVoterId = voterId || (await ensureVoterId());
       const res = await togglePostReaction({
         postId: post.id,
-        voterId,
+        voterId: activeVoterId,
         currentReaction: userReaction,
         clickedReaction: type,
       });

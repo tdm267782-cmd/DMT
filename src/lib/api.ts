@@ -346,6 +346,7 @@ export async function togglePostReaction(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       postId: params.postId,
+      voterId: params.voterId,
       nextType: nextReaction ?? 'none',
     }),
   });

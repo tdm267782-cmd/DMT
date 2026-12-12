@@ -170,18 +170,17 @@ setInterval(() => {
 }, 30 * 60 * 1000).unref();
 
 export function validateReactionTransition(
-  ipHash: string,
+  _ipHash: string,
   voterId: string,
   postId: string,
   nextType: 'like' | 'dislike' | 'none'
 ): { ok: boolean; reason?: string } {
-  const key = `${ipHash}:${postId}`;
+  const key = `${voterId}:${postId}`;
   const existing = reactionRegistry.get(key);
   if (existing && existing.type === nextType && nextType !== 'none') {
     return { ok: false, reason: 'Duplicate reaction on the same post is not permitted.' };
   }
-  reactionRegistry.set(`${ipHash}:${postId}`, { type: nextType, updatedAt: Date.now() });
-  reactionRegistry.set(`${voterId}:${postId}`, { type: nextType, updatedAt: Date.now() });
+  reactionRegistry.set(key, { type: nextType, updatedAt: Date.now() });
   return { ok: true };
 }
 

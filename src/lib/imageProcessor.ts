@@ -190,7 +190,13 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
     });
 
   if (error) {
-    throw new Error(error.message || 'Failed to upload image to Supabase Storage.');
+    const rawMsg = error.message || 'Failed to upload image to Supabase Storage.';
+    if (/bucket|not found|row-level security|policy|unauthorized/i.test(rawMsg)) {
+      throw new Error(
+        `Supabase Storage rejected the upload (${rawMsg}). Run supabase/storage_policies.sql in your Supabase SQL Editor so the "darkmonastalks-images" bucket and upload policy exist.`
+      );
+    }
+    throw new Error(rawMsg);
   }
 
   return {
