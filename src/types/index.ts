@@ -18,6 +18,8 @@ export interface Post {
   authorKeyHash?: string;
   isEdited?: boolean;
   editedAt?: Date | null;
+  isPinned?: boolean;
+  pinnedAt?: Date | null;
   content: string;
   images: string[];
   imageKeys: string[];
@@ -48,6 +50,33 @@ export interface ModerationSettings {
   maxImagesPerPost: number;
   postRetentionDays: number;
   blockedKeywords: string[];
+}
+
+export interface SiteConfig {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  siteName: string;
+  siteSubtitle: string;
+  logoUrl: string;
+  communityDescription: string;
+  announcementBanner: string;
+  postingEnabled: boolean;
+  maxPostLength: number;
+  maxImagesPerPost: number;
+  postRetentionDays: number;
+  guidelines: string[];
+  updatedAt: Date | null;
+}
+
+export interface AdminReportItem {
+  id: string;
+  targetType: 'post' | 'comment';
+  targetId: string;
+  postId: string;
+  reason: ReportReason;
+  details: string;
+  status: 'pending' | 'reviewed' | 'dismissed' | 'action_taken';
+  createdAt: string;
 }
 
 export interface PendingImage {

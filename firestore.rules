@@ -60,7 +60,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'postType', 'hasExpiry', 'authorAlias', 'content', 'images', 'imageKeys',
           'topics', 'likesCount', 'dislikesCount', 'commentsCount', 'engagementScore',
-          'status', 'createdAt', 'expiresAt', 'authorKeyHash', 'isEdited', 'editedAt'
+          'status', 'createdAt', 'expiresAt', 'authorKeyHash', 'isEdited', 'editedAt',
+          'isPinned', 'pinnedAt'
         ])
         && data.postType is string && data.postType in ['text', 'photo', 'text_photo']
         && data.hasExpiry is bool
@@ -68,6 +69,8 @@ service cloud.firestore {
         && (!('authorKeyHash' in data) || (data.authorKeyHash is string && data.authorKeyHash.size() == 64))
         && (!('isEdited' in data) || data.isEdited is bool)
         && (!('editedAt' in data) || data.editedAt == null || data.editedAt is timestamp)
+        && (!('isPinned' in data) || data.isPinned is bool)
+        && (!('pinnedAt' in data) || data.pinnedAt == null || data.pinnedAt is timestamp)
         && data.content is string && data.content.size() <= 2000
         && data.images is list && data.images.size() <= 3
         && (data.images.size() == 0 || (data.images[0] is string && data.images[0].size() <= 512))
@@ -106,6 +109,8 @@ service cloud.firestore {
         && data.authorKeyHash is string && data.authorKeyHash.size() == 64
         && data.isEdited == false
         && data.editedAt == null
+        && (!('isPinned' in data) || data.isPinned == false)
+        && (!('pinnedAt' in data) || data.pinnedAt == null)
         && data.likesCount == 0
         && data.dislikesCount == 0
         && data.commentsCount == 0
@@ -121,6 +126,15 @@ service cloud.firestore {
             && data.expiresAt <= request.time + duration.value(31, 'd')
           )
         );
+    }
+
+    function isAdminProofAfter() {
+      return exists(/databases/$(database)/documents/siteConfig/adminLock)
+        && existsAfter(/databases/$(database)/documents/siteConfig/adminProof)
+        && getAfter(/databases/$(database)/documents/siteConfig/adminProof).data.ts == request.time
+        && hashing.sha256(
+             getAfter(/databases/$(database)/documents/siteConfig/adminProof).data.secret.toUtf8()
+           ).toHexString().lower() == get(/databases/$(database)/documents/siteConfig/adminLock).data.tokenHash;
     }
 
     function isPostAuthorAfter(postId) {
@@ -152,7 +166,9 @@ service cloud.firestore {
         && incoming().dislikesCount == existing().dislikesCount
         && incoming().commentsCount == existing().commentsCount
         && incoming().engagementScore == existing().engagementScore
-        && incoming().status == existing().status;
+        && incoming().status == existing().status
+        && (!('isPinned' in existing()) || incoming().isPinned == existing().isPinned)
+        && (!('pinnedAt' in existing()) || incoming().pinnedAt == existing().pinnedAt);
     }
 
     function isValidCounterUpdate() {
@@ -176,7 +192,39 @@ service cloud.firestore {
         && incoming().status == existing().status
         && (!('authorKeyHash' in existing()) || incoming().authorKeyHash == existing().authorKeyHash)
         && (!('isEdited' in existing()) || incoming().isEdited == existing().isEdited)
-        && (!('editedAt' in existing()) || incoming().editedAt == existing().editedAt);
+        && (!('editedAt' in existing()) || incoming().editedAt == existing().editedAt)
+        && (!('isPinned' in existing()) || incoming().isPinned == existing().isPinned)
+        && (!('pinnedAt' in existing()) || incoming().pinnedAt == existing().pinnedAt);
+    }
+
+    function isValidSiteConfig(data) {
+      return data.keys().hasAll([
+          'maintenanceMode', 'maintenanceMessage', 'siteName', 'siteSubtitle',
+          'logoUrl', 'communityDescription', 'announcementBanner',
+          'postingEnabled', 'maxPostLength', 'maxImagesPerPost', 'postRetentionDays',
+          'guidelines', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'maintenanceMode', 'maintenanceMessage', 'siteName', 'siteSubtitle',
+          'logoUrl', 'communityDescription', 'announcementBanner',
+          'postingEnabled', 'maxPostLength', 'maxImagesPerPost', 'postRetentionDays',
+          'guidelines', 'updatedAt'
+        ])
+        && data.maintenanceMode is bool
+        && data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500
+        && data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 64
+        && data.siteSubtitle is string && data.siteSubtitle.size() <= 48
+        && data.logoUrl is string && data.logoUrl.size() >= 1 && data.logoUrl.size() <= 512
+        && data.logoUrl.matches('^(\\/|https:\\/\\/).*')
+        && data.communityDescription is string && data.communityDescription.size() <= 400
+        && data.announcementBanner is string && data.announcementBanner.size() <= 240
+        && data.postingEnabled is bool
+        && data.maxPostLength is int && data.maxPostLength >= 200 && data.maxPostLength <= 2000
+        && data.maxImagesPerPost is int && data.maxImagesPerPost >= 0 && data.maxImagesPerPost <= 3
+        && data.postRetentionDays is int && data.postRetentionDays >= 1 && data.postRetentionDays <= 30
+        && data.guidelines is list && data.guidelines.size() <= 10
+        && (data.guidelines.size() == 0 || (data.guidelines[0] is string && data.guidelines[0].size() <= 200))
+        && data.updatedAt is timestamp;
     }
 
     function isValidComment(data, postId) {
@@ -241,9 +289,9 @@ service cloud.firestore {
         || isAdmin();
       allow create: if isValidId(postId) && isValidNewPost(incoming());
       allow update: if isValidId(postId) && isValidPostShape(incoming()) && (
-        isAdmin() || isValidCounterUpdate() || isValidAuthorEdit(postId)
+        isAdmin() || isAdminProofAfter() || isValidCounterUpdate() || isValidAuthorEdit(postId)
       );
-      allow delete: if isValidId(postId) && (isAdmin() || isPostAuthorAfter(postId));
+      allow delete: if isValidId(postId) && (isAdmin() || isAdminProofAfter() || isPostAuthorAfter(postId));
 
       match /ownership/{docId} {
         allow read: if false;
@@ -328,6 +376,44 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create, update: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming(), uid);
       allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /siteConfig/public {
+      allow get: if true;
+      allow create, update: if isValidSiteConfig(incoming()) && (isAdmin() || isAdminProofAfter());
+      allow delete: if false;
+    }
+
+    match /siteConfig/adminLock {
+      allow read: if false;
+      allow create: if !exists(/databases/$(database)/documents/siteConfig/adminLock)
+        && incoming().keys().hasAll(['tokenHash', 'ts'])
+        && incoming().keys().hasOnly(['tokenHash', 'ts'])
+        && incoming().tokenHash is string
+        && incoming().tokenHash.size() == 64
+        && incoming().ts == request.time;
+      allow update: if isAdminProofAfter()
+        && incoming().keys().hasAll(['tokenHash', 'ts'])
+        && incoming().keys().hasOnly(['tokenHash', 'ts'])
+        && incoming().tokenHash is string
+        && incoming().tokenHash.size() == 64
+        && incoming().ts == request.time;
+      allow delete: if false;
+    }
+
+    match /siteConfig/adminProof {
+      allow read: if false;
+      allow create, update: if incoming().keys().hasAll(['secret', 'ts'])
+        && incoming().keys().hasOnly(['secret', 'ts'])
+        && incoming().secret is string
+        && incoming().secret.size() >= 16
+        && incoming().secret.size() <= 128
+        && incoming().ts == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /siteConfig/adminAuth {
+      allow read, write: if false;
     }
   }
 }

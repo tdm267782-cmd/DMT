@@ -7,22 +7,25 @@ import {
   Home,
   Info,
   Loader2,
+  Megaphone,
   Moon,
   PenSquare,
   Search,
+  ShieldAlert,
   Sparkles,
   Sun,
   X,
 } from 'lucide-react';
-import type { FeedSort, FeedTab, Post } from '../types';
+import type { FeedSort, FeedTab, ModerationSettings, Post, SiteConfig } from '../types';
 import {
-  DEFAULT_MODERATION_SETTINGS,
+  DEFAULT_SITE_CONFIG,
   ensureVoterId,
   fetchCommunityStats,
   fetchMyPosts,
   fetchPostsPage,
   fetchServerHealth,
   fetchSinglePost,
+  fetchSiteConfig,
 } from '../lib/api';
 import { getAuthorKeyHash } from '../lib/identity';
 import { isSupabaseClientConfigured } from '../lib/supabaseClient';
@@ -70,10 +73,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   } | null>(null);
   const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
+    void fetchSiteConfig()
+      .then((cfg) => {
+        setSiteConfig(cfg);
+      })
+      .finally(() => {
+        setConfigLoaded(true);
+      });
     void testFirestoreConnection();
     void ensureVoterId().then(setVoterId);
     void getAuthorKeyHash().then(setAuthorKeyHash);
@@ -82,6 +94,23 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     });
     void fetchCommunityStats().then((s) => setActivePostsCount(s.activePostsCount));
   }, []);
+
+  useEffect(() => {
+    if (siteConfig.siteName) {
+      document.title = siteConfig.siteName;
+    }
+  }, [siteConfig.siteName]);
+
+  const moderationSettings: ModerationSettings = useMemo(
+    () => ({
+      postingEnabled: siteConfig.postingEnabled,
+      maxPostLength: siteConfig.maxPostLength,
+      maxImagesPerPost: siteConfig.maxImagesPerPost,
+      postRetentionDays: siteConfig.postRetentionDays,
+      blockedKeywords: [],
+    }),
+    [siteConfig]
+  );
 
   const loadFeed = useCallback(async (mode: FeedSort) => {
     setLoadingFeed(true);
@@ -163,17 +192,29 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
   const displayedPosts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return posts.filter((p) => {
-      if (selectedTopic && !p.topics.includes(selectedTopic)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        p.content.toLowerCase().includes(q) ||
-        p.authorAlias.toLowerCase().includes(q) ||
-        p.topics.some((t) => t.toLowerCase().includes(q))
-      );
-    });
+    return posts
+      .filter((p) => {
+        if (selectedTopic && !p.topics.includes(selectedTopic)) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          p.content.toLowerCase().includes(q) ||
+          p.authorAlias.toLowerCase().includes(q) ||
+          p.topics.some((t) => t.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => {
+        const aPinned = Boolean(a.isPinned);
+        const bPinned = Boolean(b.isPinned);
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+        if (aPinned && bPinned) {
+          const aT = a.pinnedAt?.getTime() || a.createdAt.getTime();
+          const bT = b.pinnedAt?.getTime() || b.createdAt.getTime();
+          return bT - aT;
+        }
+        return 0;
+      });
   }, [posts, searchQuery, selectedTopic]);
 
   function openWriteTab() {
@@ -210,14 +251,64 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }
 
+  if (!configLoaded) {
+    return (
+      <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] flex items-center justify-center">
+        <Loader2 className="w-7 h-7 animate-spin text-[#B91C1C]" />
+      </div>
+    );
+  }
+
+  if (siteConfig.maintenanceMode) {
+    return (
+      <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] flex flex-col items-center justify-center px-5 py-10">
+        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shadow-xl overflow-hidden">
+          <div className="crimson-hairline" />
+          <div className="p-7 sm:p-8 text-center space-y-5">
+            <div className="flex justify-center">
+              <BrandLogo size="lg" logoUrl={siteConfig.logoUrl} alt={siteConfig.siteName} />
+            </div>
+            <div className="space-y-1">
+              <h1 className="font-display text-lg font-bold tracking-wider">
+                {siteConfig.siteName}
+              </h1>
+              {siteConfig.siteSubtitle && (
+                <p className="text-[11px] font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
+                  {siteConfig.siteSubtitle}
+                </p>
+              )}
+            </div>
+            <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.06] p-4 space-y-2">
+              <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#B91C1C] dark:text-[#EF4444]">
+                <ShieldAlert className="w-4 h-4" />
+                <span>Under Maintenance</span>
+              </div>
+              <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-wrap">
+                {siteConfig.maintenanceMessage}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] pb-20 lg:pb-10">
       {/* Mobile Top Bar (Compact 52px) */}
       <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 dark:bg-[#0F0F0F]/90 backdrop-blur-md border-b border-zinc-200 dark:border-white/[0.08] flex items-center justify-between">
         <Link to="/" className="flex items-center gap-2.5 min-w-0">
-          <BrandLogo size="sm" />
+          <BrandLogo size="sm" logoUrl={siteConfig.logoUrl} alt={siteConfig.siteName} />
           <span className="font-display text-sm font-bold tracking-wider truncate">
-            DARK MONASTALKS
+            {siteConfig.siteName}
           </span>
         </Link>
         <button
@@ -236,14 +327,21 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <aside className="hidden lg:flex flex-col justify-between w-64 shrink-0 sticky top-6 h-[calc(100vh-3rem)] rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5">
           <div className="space-y-6">
             <Link to="/" className="flex flex-col items-center text-center gap-3 group">
-              <BrandLogo size="lg" className="group-hover:border-[#EF4444]/60 transition-colors" />
+              <BrandLogo
+                size="lg"
+                logoUrl={siteConfig.logoUrl}
+                alt={siteConfig.siteName}
+                className="group-hover:border-[#EF4444]/60 transition-colors"
+              />
               <div>
                 <div className="font-display text-base font-bold tracking-wider">
-                  DARK MONASTALKS
+                  {siteConfig.siteName}
                 </div>
-                <div className="text-[11px] font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
-                  SINCE 2026
-                </div>
+                {siteConfig.siteSubtitle && (
+                  <div className="text-[11px] font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
+                    {siteConfig.siteSubtitle}
+                  </div>
+                )}
               </div>
             </Link>
 
@@ -364,6 +462,13 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             </div>
           ) : (
             <>
+              {siteConfig.announcementBanner.trim() && (
+                <div className="rounded-xl bg-white dark:bg-[#151515] border border-[#B91C1C]/35 px-4 py-3 flex items-start gap-2.5 text-xs text-zinc-800 dark:text-zinc-200">
+                  <Megaphone className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444] shrink-0 mt-0.5" />
+                  <p className="leading-relaxed">{siteConfig.announcementBanner}</p>
+                </div>
+              )}
+
               {/* Feed Tabs & Search Bar */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                 {activeTab !== 'write' && (
@@ -432,7 +537,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               {activeTab === 'write' ? (
                 <div className="space-y-6">
                   <PostComposer
-                    settings={DEFAULT_MODERATION_SETTINGS}
+                    settings={moderationSettings}
                     storageConfigured={storageConfigured}
                     inputRef={composerTextareaRef}
                     onPostCreated={(created) => {
@@ -581,7 +686,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             activePostsCount={activePostsCount}
             posts={posts}
             selectedTopic={selectedTopic}
-            retentionDays={DEFAULT_MODERATION_SETTINGS.postRetentionDays}
+            retentionDays={siteConfig.postRetentionDays}
+            communityDescription={siteConfig.communityDescription}
+            guidelines={siteConfig.guidelines}
             onSelectTopic={handleTopicSelection}
           />
         </aside>
@@ -675,7 +782,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               activePostsCount={activePostsCount}
               posts={posts}
               selectedTopic={selectedTopic}
-              retentionDays={DEFAULT_MODERATION_SETTINGS.postRetentionDays}
+              retentionDays={siteConfig.postRetentionDays}
+              communityDescription={siteConfig.communityDescription}
+              guidelines={siteConfig.guidelines}
               onSelectTopic={handleTopicSelection}
             />
           </div>

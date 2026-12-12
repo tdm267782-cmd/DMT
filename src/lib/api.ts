@@ -16,10 +16,12 @@ import {
   writeBatch,
   type DocumentData,
   type QueryDocumentSnapshot,
+  type WriteBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { getAuthorKeyHash, getOrCreateAuthorSecret } from './identity';
 import type {
+  AdminReportItem,
   CommentItem,
   FeedSort,
   ModerationSettings,
@@ -27,6 +29,7 @@ import type {
   PostType,
   ReactionType,
   ReportReason,
+  SiteConfig,
 } from '../types';
 
 const EPOCH_FLOOR = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z'));
@@ -37,6 +40,29 @@ export const DEFAULT_MODERATION_SETTINGS: ModerationSettings = {
   maxImagesPerPost: 3,
   postRetentionDays: 30,
   blockedKeywords: [],
+};
+
+export const DEFAULT_SITE_CONFIG: SiteConfig = {
+  maintenanceMode: false,
+  maintenanceMessage:
+    'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
+  siteName: 'DARK MONASTALKS',
+  siteSubtitle: 'SINCE 2026',
+  logoUrl: '/assets/aistudio/image_57aafede.png',
+  communityDescription:
+    'An anonymous confession and campus discussion wall. Speak freely without an account.',
+  announcementBanner: '',
+  postingEnabled: true,
+  maxPostLength: 2000,
+  maxImagesPerPost: 3,
+  postRetentionDays: 30,
+  guidelines: [
+    'No harassment, threats, hate speech, or targeted bullying.',
+    'Never share private personal details, addresses, or phone numbers.',
+    'Text-only posts stay permanently; photo posts purge after 30 days.',
+    'Rate limits and server logs protect against spam and abuse.',
+  ],
+  updatedAt: null,
 };
 
 function inferPostType(d: DocumentData, images: string[], content: string): PostType {
@@ -64,6 +90,8 @@ function mapPostData(id: string, d: DocumentData): Post {
     authorKeyHash: typeof d.authorKeyHash === 'string' ? d.authorKeyHash : undefined,
     isEdited: Boolean(d.isEdited),
     editedAt: d.editedAt instanceof Timestamp ? d.editedAt.toDate() : null,
+    isPinned: Boolean(d.isPinned),
+    pinnedAt: d.pinnedAt instanceof Timestamp ? d.pinnedAt.toDate() : null,
     content,
     images,
     imageKeys: Array.isArray(d.imageKeys) ? d.imageKeys.map(String) : [],
@@ -302,6 +330,8 @@ export async function createPost(params: {
       authorKeyHash,
       isEdited: false,
       editedAt: null,
+      isPinned: false,
+      pinnedAt: null,
       content: params.content,
       images: params.images,
       imageKeys: params.imageKeys,
@@ -323,6 +353,8 @@ export async function createPost(params: {
       authorKeyHash,
       isEdited: false,
       editedAt: null,
+      isPinned: false,
+      pinnedAt: null,
       content: params.content,
       images: params.images,
       imageKeys: params.imageKeys,
@@ -594,5 +626,366 @@ export async function fetchCommunityStats(): Promise<{ activePostsCount: number 
     return { activePostsCount: countSnap.data().count };
   } catch {
     return { activePostsCount: 0 };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public Site Configuration & Admin Console Controls (/adminlogin)
+// ---------------------------------------------------------------------------
+function mapSiteConfigData(d: DocumentData | undefined): SiteConfig {
+  if (!d) return { ...DEFAULT_SITE_CONFIG };
+  return {
+    maintenanceMode: Boolean(d.maintenanceMode),
+    maintenanceMessage:
+      typeof d.maintenanceMessage === 'string' && d.maintenanceMessage.trim()
+        ? d.maintenanceMessage.trim()
+        : DEFAULT_SITE_CONFIG.maintenanceMessage,
+    siteName:
+      typeof d.siteName === 'string' && d.siteName.trim()
+        ? d.siteName.trim()
+        : DEFAULT_SITE_CONFIG.siteName,
+    siteSubtitle:
+      typeof d.siteSubtitle === 'string'
+        ? d.siteSubtitle.trim()
+        : DEFAULT_SITE_CONFIG.siteSubtitle,
+    logoUrl:
+      typeof d.logoUrl === 'string' && (d.logoUrl.startsWith('/') || d.logoUrl.startsWith('https://'))
+        ? d.logoUrl
+        : DEFAULT_SITE_CONFIG.logoUrl,
+    communityDescription:
+      typeof d.communityDescription === 'string'
+        ? d.communityDescription
+        : DEFAULT_SITE_CONFIG.communityDescription,
+    announcementBanner:
+      typeof d.announcementBanner === 'string' ? d.announcementBanner : '',
+    postingEnabled: d.postingEnabled === undefined ? true : Boolean(d.postingEnabled),
+    maxPostLength: Number(d.maxPostLength) || DEFAULT_SITE_CONFIG.maxPostLength,
+    maxImagesPerPost:
+      d.maxImagesPerPost === undefined
+        ? DEFAULT_SITE_CONFIG.maxImagesPerPost
+        : Number(d.maxImagesPerPost),
+    postRetentionDays: Number(d.postRetentionDays) || DEFAULT_SITE_CONFIG.postRetentionDays,
+    guidelines:
+      Array.isArray(d.guidelines) && d.guidelines.length > 0
+        ? d.guidelines.map(String)
+        : DEFAULT_SITE_CONFIG.guidelines,
+    updatedAt: d.updatedAt instanceof Timestamp ? d.updatedAt.toDate() : null,
+  };
+}
+
+export async function fetchSiteConfig(): Promise<SiteConfig> {
+  try {
+    const snap = await getDoc(doc(db, 'siteConfig', 'public'));
+    if (!snap.exists()) return { ...DEFAULT_SITE_CONFIG };
+    return mapSiteConfigData(snap.data());
+  } catch {
+    return { ...DEFAULT_SITE_CONFIG };
+  }
+}
+
+export async function fetchAllPostsForAdmin(): Promise<Post[]> {
+  try {
+    const q = query(
+      collection(db, 'posts'),
+      where('createdAt', '>=', EPOCH_FLOOR),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    const nowMs = Date.now();
+    return snap.docs
+      .map((s) => mapPostData(s.id, s.data()))
+      .filter((p) => isPostVisibleInFeed(p, nowMs));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'posts');
+  }
+}
+
+async function commitWithAdminProof(
+  mutationSecret: string,
+  mutationHash: string,
+  applyBatch: (batch: WriteBatch) => void
+): Promise<void> {
+  const proofRef = doc(db, 'siteConfig', 'adminProof');
+  const runBatch = async () => {
+    const batch = writeBatch(db);
+    batch.set(proofRef, { secret: mutationSecret, ts: serverTimestamp() });
+    applyBatch(batch);
+    await batch.commit();
+  };
+
+  try {
+    await runBatch();
+  } catch {
+    // On first-ever admin write without server Admin credentials, initialize siteConfig/adminLock
+    try {
+      await setDoc(doc(db, 'siteConfig', 'adminLock'), {
+        tokenHash: mutationHash,
+        ts: serverTimestamp(),
+      });
+    } catch {
+      // Lock already exists with a different hash or write was denied
+    }
+    await runBatch();
+  }
+}
+
+export async function fetchAdminAuthStatus(): Promise<{
+  configured: boolean;
+  mode: 'env' | 'claimed' | 'unclaimed';
+}> {
+  const res = await fetch('/api/admin/auth-status');
+  const data = await parseJsonSafely<{
+    configured?: boolean;
+    mode?: 'env' | 'claimed' | 'unclaimed';
+  }>(res);
+  if (!res.ok || !data) {
+    throw new Error('Unable to check admin status.');
+  }
+  return {
+    configured: Boolean(data.configured),
+    mode: data.mode || 'unclaimed',
+  };
+}
+
+export async function claimAdminCredentialsOnServer(params: {
+  username: string;
+  password: string;
+}): Promise<{ token: string; username: string; mutationSecret: string; mutationHash: string }> {
+  const res = await fetch('/api/admin/claim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    token?: string;
+    username?: string;
+    mutationSecret?: string;
+    mutationHash?: string;
+    error?: string;
+  }>(res);
+  if (!res.ok || !data?.ok || !data.token) {
+    throw new Error(data?.error || 'Failed to initialize admin account.');
+  }
+  return {
+    token: data.token,
+    username: data.username || params.username,
+    mutationSecret: data.mutationSecret || '',
+    mutationHash: data.mutationHash || '',
+  };
+}
+
+export async function loginAdminOnServer(params: {
+  username: string;
+  password: string;
+}): Promise<{ token: string; username: string; mutationSecret: string; mutationHash: string }> {
+  const res = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    token?: string;
+    username?: string;
+    mutationSecret?: string;
+    mutationHash?: string;
+    error?: string;
+  }>(res);
+  if (!res.ok || !data?.ok || !data.token) {
+    throw new Error(data?.error || 'Invalid admin username or password.');
+  }
+  return {
+    token: data.token,
+    username: data.username || params.username,
+    mutationSecret: data.mutationSecret || '',
+    mutationHash: data.mutationHash || '',
+  };
+}
+
+export async function verifyAdminTokenOnServer(
+  token: string
+): Promise<{ ok: boolean; username?: string; mutationSecret?: string; mutationHash?: string }> {
+  const res = await fetch('/api/admin/verify', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    username?: string;
+    mutationSecret?: string;
+    mutationHash?: string;
+  }>(res);
+  if (!res.ok || !data?.ok) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    username: data.username,
+    mutationSecret: data.mutationSecret,
+    mutationHash: data.mutationHash,
+  };
+}
+
+export async function saveAdminSiteConfig(
+  token: string,
+  config: Omit<SiteConfig, 'updatedAt'>
+): Promise<SiteConfig> {
+  const res = await fetch('/api/admin/site-config', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    appliedOnServer?: boolean;
+    config?: Omit<SiteConfig, 'updatedAt'>;
+    mutationSecret?: string;
+    mutationHash?: string;
+    error?: string;
+  }>(res);
+
+  if (!res.ok || !data?.ok || !data.config) {
+    throw new Error(data?.error || 'Unable to save site settings.');
+  }
+
+  if (!data.appliedOnServer) {
+    if (!data.mutationSecret || !data.mutationHash) {
+      throw new Error('Missing admin mutation proof.');
+    }
+    try {
+      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
+        batch.set(doc(db, 'siteConfig', 'public'), {
+          ...data.config,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'siteConfig/public');
+    }
+  }
+
+  return { ...data.config, updatedAt: new Date() };
+}
+
+export async function toggleAdminPinPost(
+  token: string,
+  postId: string,
+  isPinned: boolean
+): Promise<void> {
+  const res = await fetch('/api/admin/posts/pin', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ postId, isPinned }),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    appliedOnServer?: boolean;
+    mutationSecret?: string;
+    mutationHash?: string;
+    error?: string;
+  }>(res);
+
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to update pin state.');
+  }
+
+  if (!data.appliedOnServer) {
+    if (!data.mutationSecret || !data.mutationHash) {
+      throw new Error('Missing admin mutation proof.');
+    }
+    try {
+      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
+        batch.update(doc(db, 'posts', postId), {
+          isPinned,
+          pinnedAt: isPinned ? serverTimestamp() : null,
+        });
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `posts/${postId}`);
+    }
+  }
+}
+
+export async function deleteAdminPost(token: string, post: Post): Promise<void> {
+  const res = await fetch('/api/admin/posts/delete', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ postId: post.id, imageKeys: post.imageKeys }),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    appliedOnServer?: boolean;
+    mutationSecret?: string;
+    mutationHash?: string;
+    error?: string;
+  }>(res);
+
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to delete post.');
+  }
+
+  if (!data.appliedOnServer) {
+    if (!data.mutationSecret || !data.mutationHash) {
+      throw new Error('Missing admin mutation proof.');
+    }
+    try {
+      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
+        batch.delete(doc(db, 'posts', post.id));
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `posts/${post.id}`);
+    }
+  }
+}
+
+export async function fetchAdminReports(token: string): Promise<{
+  reports: AdminReportItem[];
+  serverFirestoreUnavailable: boolean;
+}> {
+  const res = await fetch('/api/admin/reports', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    reports?: AdminReportItem[];
+    serverFirestoreUnavailable?: boolean;
+    error?: string;
+  }>(res);
+
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to load reports.');
+  }
+  return {
+    reports: Array.isArray(data.reports) ? data.reports : [],
+    serverFirestoreUnavailable: Boolean(data.serverFirestoreUnavailable),
+  };
+}
+
+export async function updateAdminReportStatus(
+  token: string,
+  reportId: string,
+  status: 'reviewed' | 'dismissed' | 'action_taken'
+): Promise<void> {
+  const res = await fetch('/api/admin/reports/status', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reportId, status }),
+  });
+  const data = await parseJsonSafely<{ ok?: boolean; error?: string }>(res);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to update report status.');
   }
 }

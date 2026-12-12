@@ -48,8 +48,205 @@
   background: rgba(185, 28, 28, 0.6);
 }
 
+/* ---------------------------------------------------------------------------
+ * Heart Like Button Animations (~480–540ms)
+ * --------------------------------------------------------------------------- */
+@keyframes dm-heart-pop {
+  0% {
+    transform: scale(1);
+  }
+  20% {
+    transform: scale(0.76);
+  }
+  52% {
+    transform: scale(1.38);
+  }
+  74% {
+    transform: scale(0.92);
+  }
+  88% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes dm-heart-unlike {
+  0% {
+    transform: scale(1);
+  }
+  30% {
+    transform: scale(1.12);
+  }
+  65% {
+    transform: scale(0.84);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes dm-heart-ring {
+  0% {
+    opacity: 0.75;
+    transform: scale(0.4);
+  }
+  70% {
+    opacity: 0.35;
+    transform: scale(1.7);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.95);
+  }
+}
+
+@keyframes dm-particle-burst {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.35) rotate(0deg);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(calc(var(--tx) * 0.38), calc(var(--ty) * 0.38)) scale(1.1) rotate(var(--rot));
+  }
+  75% {
+    opacity: 0.9;
+    transform: translate(calc(var(--tx) * 0.95), calc(var(--ty) * 0.95)) scale(0.85) rotate(var(--rot));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx), var(--ty)) scale(0.2) rotate(var(--rot));
+  }
+}
+
+@keyframes dm-count-up {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dm-count-down {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dm-heart-pop {
+  animation: dm-heart-pop 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.dm-heart-unlike {
+  animation: dm-heart-unlike 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.dm-heart-ring {
+  animation: dm-heart-ring 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dm-particle-burst {
+  animation: dm-particle-burst 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dm-count-up {
+  animation: dm-count-up 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dm-count-down {
+  animation: dm-count-down 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* ---------------------------------------------------------------------------
+ * Dislike Middle-Finger & Fixed Hole Animation (1.32s = 3 complete cycles)
+ * --------------------------------------------------------------------------- */
+@keyframes dm-dislike-hole-appear {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.15) scaleY(0.15);
+  }
+  6% {
+    opacity: 1;
+    transform: scaleX(1.1) scaleY(1.12);
+  }
+  10% {
+    opacity: 1;
+    transform: scaleX(1) scaleY(1);
+  }
+  91% {
+    opacity: 1;
+    transform: scaleX(1) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(0.15) scaleY(0.15);
+  }
+}
+
+@keyframes dm-dislike-hand-thrust {
+  0% {
+    transform: translateY(0px);
+  }
+  8% {
+    transform: translateY(1.2px);
+  }
+  18% {
+    transform: translateY(-10.5px);
+  }
+  33% {
+    transform: translateY(0px);
+  }
+  49% {
+    transform: translateY(-10.5px);
+  }
+  65% {
+    transform: translateY(0px);
+  }
+  81% {
+    transform: translateY(-10.5px);
+  }
+  95% {
+    transform: translateY(0.8px);
+  }
+  100% {
+    transform: translateY(0px);
+  }
+}
+
+.dm-dislike-hole-active {
+  transform-box: view-box;
+  transform-origin: 18px 9px;
+  animation: dm-dislike-hole-appear 1320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.dm-dislike-hand-active {
+  animation: dm-dislike-hand-thrust 1320ms cubic-bezier(0.45, 0, 0.55, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
+  }
+
+  .dm-heart-pop,
+  .dm-heart-unlike,
+  .dm-heart-ring,
+  .dm-particle-burst,
+  .dm-count-up,
+  .dm-count-down,
+  .dm-dislike-hole-active,
+  .dm-dislike-hand-active {
+    animation: none !important;
+    transition: none !important;
   }
 }

@@ -24,6 +24,8 @@ import {
   validateContentOnServer,
 } from '../lib/api';
 import { CommentSection } from './CommentSection';
+import { HeartLikeButton } from './HeartLikeButton';
+import { DislikeFingerButton } from './DislikeFingerButton';
 
 interface PostCardProps {
   post: Post;
@@ -415,39 +417,19 @@ export function PostCard({
         {/* Social Interactions Bar */}
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-100 dark:border-white/[0.06]">
           <div className="flex items-center gap-1 sm:gap-2">
-            <button
-              type="button"
+            <HeartLikeButton
+              isLiked={userReaction === 'like'}
+              count={post.likesCount}
+              disabled={reacting}
               onClick={() => handleReaction('like')}
-              disabled={reacting}
-              aria-pressed={userReaction === 'like'}
-              className={`min-h-[44px] sm:min-h-[38px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                userReaction === 'like'
-                  ? 'bg-[#B91C1C]/15 text-[#B91C1C] dark:text-[#EF4444] border border-[#B91C1C]/40'
-                  : 'text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]'
-              }`}
-            >
-              <span aria-hidden="true" className="text-sm leading-none">
-                👍
-              </span>
-              <span className="font-mono-tabular">{post.likesCount}</span>
-            </button>
+            />
 
-            <button
-              type="button"
-              onClick={() => handleReaction('dislike')}
+            <DislikeFingerButton
+              isDisliked={userReaction === 'dislike'}
+              count={post.dislikesCount}
               disabled={reacting}
-              aria-pressed={userReaction === 'dislike'}
-              className={`min-h-[44px] sm:min-h-[38px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                userReaction === 'dislike'
-                  ? 'bg-[#B91C1C]/15 text-[#B91C1C] dark:text-[#EF4444] border border-[#B91C1C]/40'
-                  : 'text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]'
-              }`}
-            >
-              <span aria-hidden="true" className="text-sm leading-none">
-                🖕
-              </span>
-              <span className="font-mono-tabular">{post.dislikesCount}</span>
-            </button>
+              onTriggerDislike={() => handleReaction('dislike')}
+            />
 
             <button
               type="button"

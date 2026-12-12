@@ -35,6 +35,15 @@
           "format": "date-time",
           "description": "Server timestamp of the latest author edit, or null."
         },
+        "isPinned": {
+          "type": "boolean",
+          "description": "True when pinned to the top of the unified feed by an administrator."
+        },
+        "pinnedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when pinned by an administrator, or null."
+        },
         "content": {
           "type": "string",
           "description": "Post text body (empty only for photo-only posts).",
@@ -245,6 +254,41 @@
         }
       },
       "required": ["uid", "email", "role", "createdAt"]
+    },
+    "SiteConfig": {
+      "title": "SiteConfig",
+      "description": "Public branding, maintenance mode, guidelines, and posting configuration managed from /adminlogin.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 500 },
+        "siteName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "siteSubtitle": { "type": "string", "maxLength": 48 },
+        "logoUrl": { "type": "string", "maxLength": 512 },
+        "communityDescription": { "type": "string", "maxLength": 400 },
+        "announcementBanner": { "type": "string", "maxLength": 240 },
+        "postingEnabled": { "type": "boolean" },
+        "maxPostLength": { "type": "integer" },
+        "maxImagesPerPost": { "type": "integer" },
+        "postRetentionDays": { "type": "integer" },
+        "guidelines": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "maintenanceMode",
+        "maintenanceMessage",
+        "siteName",
+        "siteSubtitle",
+        "logoUrl",
+        "communityDescription",
+        "announcementBanner",
+        "postingEnabled",
+        "maxPostLength",
+        "maxImagesPerPost",
+        "postRetentionDays",
+        "guidelines",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -267,6 +311,10 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Administrator allowlist records."
+    },
+    "/siteConfig/{docId}": {
+      "schema": { "$ref": "#/entities/SiteConfig" },
+      "description": "Public site branding/maintenance settings at public, and private admin auth/lock state."
     }
   }
 }

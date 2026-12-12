@@ -185,7 +185,11 @@ export function PostComposer({
           ref={inputRef}
           value={content}
           onChange={(e) => setContent(e.target.value)}
-          placeholder="Speak into the dark. Add #topics to tag your post..."
+          placeholder={
+            settings.postingEnabled
+              ? 'Speak into the dark. Add #topics to tag your post...'
+              : 'New posting has been temporarily paused by the administrator.'
+          }
           disabled={!settings.postingEnabled || isSubmitting}
           rows={3}
           maxLength={maxLen}

@@ -6,14 +6,25 @@ interface CommunityPanelsProps {
   posts: Post[];
   selectedTopic: string | null;
   retentionDays: number;
+  communityDescription?: string;
+  guidelines?: string[];
   onSelectTopic: (topic: string | null) => void;
 }
+
+const FALLBACK_GUIDELINES = [
+  'No harassment, threats, hate speech, or targeted bullying.',
+  'Never share private personal details, addresses, or phone numbers.',
+  'Text-only posts stay permanently; photo posts purge after 30 days.',
+  'Rate limits and server logs protect against spam and abuse.',
+];
 
 export function CommunityPanels({
   activePostsCount,
   posts,
   selectedTopic,
   retentionDays,
+  communityDescription,
+  guidelines,
   onSelectTopic,
 }: CommunityPanelsProps) {
   const topicCounts = new Map<string, number>();
@@ -30,14 +41,22 @@ export function CommunityPanels({
     .sort((a, b) => b[1] - a[1])
     .slice(0, 6);
 
+  const displayGuidelines =
+    guidelines && guidelines.length > 0 ? guidelines : FALLBACK_GUIDELINES;
+
   return (
     <div className="space-y-5">
-      {/* Community Statistics */}
+      {/* Community Statistics & Description */}
       <section className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-4 space-y-3">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#A1A1AA]">
           <Flame className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
           <span>Community Pulse</span>
         </div>
+        {communityDescription && communityDescription.trim() && (
+          <p className="text-xs text-zinc-600 dark:text-[#A1A1AA] leading-relaxed">
+            {communityDescription}
+          </p>
+        )}
         <div className="grid grid-cols-2 gap-3">
           <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
             <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
@@ -118,10 +137,11 @@ export function CommunityPanels({
           <span>Guidelines & Safety</span>
         </div>
         <ul className="space-y-1.5 text-xs text-zinc-600 dark:text-[#A1A1AA] leading-relaxed">
-          <li>1. No harassment, threats, hate speech, or targeted bullying.</li>
-          <li>2. Never share private personal details, addresses, or phone numbers.</li>
-          <li>3. Text-only posts stay permanently; photo posts purge after {retentionDays} days.</li>
-          <li>4. Rate limits and server logs protect against spam and abuse.</li>
+          {displayGuidelines.map((line, index) => (
+            <li key={`${index}-${line.slice(0, 16)}`}>
+              {index + 1}. {line}
+            </li>
+          ))}
         </ul>
       </section>
     </div>

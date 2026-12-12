@@ -1,18 +1,27 @@
 import crypto from 'node:crypto';
 import 'dotenv/config';
 import express from 'express';
+import { FieldValue } from 'firebase-admin/firestore';
 import {
   checkRateLimit,
+  claimAdminCredentials,
   generateVoterId,
+  getAdminAuthStatus,
+  getAdminFirestoreDb,
+  getAdminMutationProof,
   getClientIp,
   hashIp,
+  issueAdminSessionToken,
   loadFirebaseConfig,
   parseCookie,
   setVoterCookie,
   signVoterId,
   validateReactionTransition,
+  validateSiteConfigPayload,
   validateUserContent,
+  verifyAdminLogin,
   verifyAdminRequest,
+  verifyAdminSessionToken,
   verifySignedVoterToken,
 } from './security.ts';
 import {
@@ -321,6 +330,248 @@ export function createApiApp(): express.Express {
 
   app.post('/api/cron/cleanup', handleCleanup);
   app.get('/api/cron/cleanup', handleCleanup);
+
+  // ---------------------------------------------------------------------------
+  // Admin Console (/adminlogin) Endpoints
+  // ---------------------------------------------------------------------------
+  app.get('/api/admin/auth-status', async (_req, res) => {
+    const status = await getAdminAuthStatus();
+    res.json(status);
+  });
+
+  app.post('/api/admin/claim', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('admin-auth', hashIp(ip), 10, 15 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Too many authentication attempts. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const claimed = await claimAdminCredentials(username, password);
+    if (!claimed.ok) {
+      res.status(400).json({ error: claimed.error || 'Unable to initialize admin credentials.' });
+      return;
+    }
+
+    const cleanUser = username.trim();
+    const token = issueAdminSessionToken(cleanUser);
+    const proof = getAdminMutationProof();
+    res.json({ ok: true, token, username: cleanUser, ...proof });
+  });
+
+  app.post('/api/admin/login', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('admin-auth', hashIp(ip), 10, 15 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Too many login attempts. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const verified = await verifyAdminLogin(username, password);
+    if (!verified.ok || !verified.username) {
+      res.status(401).json({ error: verified.error || 'Invalid credentials.' });
+      return;
+    }
+
+    const token = issueAdminSessionToken(verified.username);
+    const proof = getAdminMutationProof();
+    res.json({ ok: true, token, username: verified.username, ...proof });
+  });
+
+  app.get('/api/admin/verify', (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Admin session expired or invalid.' });
+      return;
+    }
+    res.json({ ok: true, username: check.username, ...getAdminMutationProof() });
+  });
+
+  app.post('/api/admin/site-config', async (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const validated = validateSiteConfigPayload((req.body || {}) as Record<string, unknown>);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const proof = getAdminMutationProof();
+    try {
+      const db = getAdminFirestoreDb();
+      if (db) {
+        await db.doc('siteConfig/adminLock').set({
+          tokenHash: proof.mutationHash,
+          ts: FieldValue.serverTimestamp(),
+        });
+        await db.doc('siteConfig/public').set({
+          ...validated.config,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        res.json({ ok: true, appliedOnServer: true, config: validated.config });
+        return;
+      }
+    } catch {
+      // Fallback to client proof commit when Firestore Admin ADC is unavailable
+    }
+
+    res.json({ ok: true, appliedOnServer: false, config: validated.config, ...proof });
+  });
+
+  app.post('/api/admin/posts/pin', async (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const postId = typeof req.body?.postId === 'string' ? req.body.postId : '';
+    const isPinned = Boolean(req.body?.isPinned);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+      res.status(400).json({ error: 'Invalid post ID.' });
+      return;
+    }
+
+    const proof = getAdminMutationProof();
+    try {
+      const db = getAdminFirestoreDb();
+      if (db) {
+        await db.doc('siteConfig/adminLock').set({
+          tokenHash: proof.mutationHash,
+          ts: FieldValue.serverTimestamp(),
+        });
+        await db.doc(`posts/${postId}`).update({
+          isPinned,
+          pinnedAt: isPinned ? FieldValue.serverTimestamp() : null,
+        });
+        res.json({ ok: true, appliedOnServer: true, isPinned });
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    res.json({ ok: true, appliedOnServer: false, isPinned, ...proof });
+  });
+
+  app.post('/api/admin/posts/delete', async (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const postId = typeof req.body?.postId === 'string' ? req.body.postId : '';
+    const imageKeys = Array.isArray(req.body?.imageKeys) ? req.body.imageKeys.map(String) : [];
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+      res.status(400).json({ error: 'Invalid post ID.' });
+      return;
+    }
+
+    const mediaRes = imageKeys.length > 0 ? await deleteSupabaseImages(imageKeys) : { deleted: 0 };
+    const proof = getAdminMutationProof();
+
+    try {
+      const db = getAdminFirestoreDb();
+      if (db) {
+        const postRef = db.doc(`posts/${postId}`);
+        const commentsSnap = await postRef.collection('comments').limit(400).get();
+        if (!commentsSnap.empty) {
+          const b = db.batch();
+          commentsSnap.docs.forEach((c) => b.delete(c.ref));
+          await b.commit();
+        }
+        const reactionsSnap = await postRef.collection('reactions').limit(400).get();
+        if (!reactionsSnap.empty) {
+          const b = db.batch();
+          reactionsSnap.docs.forEach((r) => b.delete(r.ref));
+          await b.commit();
+        }
+        await postRef.delete();
+        res.json({ ok: true, appliedOnServer: true, imagesDeleted: mediaRes.deleted });
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    res.json({ ok: true, appliedOnServer: false, imagesDeleted: mediaRes.deleted, ...proof });
+  });
+
+  app.get('/api/admin/reports', async (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    try {
+      const db = getAdminFirestoreDb();
+      if (!db) {
+        res.json({ ok: true, reports: [], serverFirestoreUnavailable: true });
+        return;
+      }
+      const snap = await db.collection('reports').orderBy('createdAt', 'desc').limit(50).get();
+      const reports = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          targetType: data.targetType || 'post',
+          targetId: data.targetId || '',
+          postId: data.postId || '',
+          reason: data.reason || 'other',
+          details: data.details || '',
+          status: data.status || 'pending',
+          createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : new Date().toISOString(),
+        };
+      });
+      res.json({ ok: true, reports, serverFirestoreUnavailable: false });
+    } catch {
+      res.json({ ok: true, reports: [], serverFirestoreUnavailable: true });
+    }
+  });
+
+  app.post('/api/admin/reports/status', async (req, res) => {
+    const check = verifyAdminSessionToken(req.headers.authorization);
+    if (!check.authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const reportId = typeof req.body?.reportId === 'string' ? req.body.reportId : '';
+    const status = req.body?.status;
+    if (
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(reportId) ||
+      !['reviewed', 'dismissed', 'action_taken'].includes(status)
+    ) {
+      res.status(400).json({ error: 'Invalid report update.' });
+      return;
+    }
+
+    try {
+      const db = getAdminFirestoreDb();
+      if (!db) {
+        res.status(503).json({ error: 'Server Firestore credentials unavailable.' });
+        return;
+      }
+      await db.doc(`reports/${reportId}`).update({ status });
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Unable to update report status.' });
+    }
+  });
 
   return app;
 }
