@@ -98,28 +98,55 @@ function mapCommentDoc(snap: QueryDocumentSnapshot<DocumentData>): CommentItem {
 // ---------------------------------------------------------------------------
 // Backend Session & Validation Helpers
 // ---------------------------------------------------------------------------
+async function parseJsonSafely<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function getReadableErrorMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const raw = err.message || fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (parsed.error) return parsed.error;
+  } catch {
+    // not JSON
+  }
+  return raw;
+}
+
 export async function fetchServerHealth(): Promise<{
   ok: boolean;
   storageConfigured: boolean;
   maxImageBytes: number;
 }> {
-  const res = await fetch('/api/health');
-  if (!res.ok) {
+  try {
+    const res = await fetch('/api/health');
+    if (!res.ok) {
+      return { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+    }
+    const data = await parseJsonSafely<{
+      ok: boolean;
+      storageConfigured: boolean;
+      maxImageBytes: number;
+    }>(res);
+    return data || { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
+  } catch {
     return { ok: false, storageConfigured: false, maxImageBytes: 2 * 1024 * 1024 };
   }
-  return (await res.json()) as {
-    ok: boolean;
-    storageConfigured: boolean;
-    maxImageBytes: number;
-  };
 }
 
 export async function ensureVoterId(): Promise<string> {
   try {
     const res = await fetch('/api/session/voter', { credentials: 'include' });
     if (res.ok) {
-      const data = (await res.json()) as { voterId?: string };
-      if (data.voterId) return data.voterId;
+      const data = await parseJsonSafely<{ voterId?: string }>(res);
+      if (data?.voterId) return data.voterId;
     }
   } catch {
     // Fallback below if network momentarily interrupted
@@ -144,14 +171,16 @@ export async function validateContentOnServer(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = (await res.json()) as {
+  const data = await parseJsonSafely<{
     ok?: boolean;
     sanitized?: string;
     topics?: string[];
     error?: string;
-  };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || 'Content validation failed.');
+  }>(res);
+  if (!res.ok || !data?.ok) {
+    throw new Error(
+      data?.error || `Server validation failed (${res.status}). Ensure API routes are deployed.`
+    );
   }
   return {
     sanitized: data.sanitized || '',
@@ -321,9 +350,11 @@ export async function togglePostReaction(params: {
     }),
   });
 
-  const valData = (await valRes.json()) as { ok?: boolean; voterId?: string; error?: string };
-  if (!valRes.ok || !valData.ok) {
-    throw new Error(valData.error || 'Reaction could not be validated.');
+  const valData = await parseJsonSafely<{ ok?: boolean; voterId?: string; error?: string }>(valRes);
+  if (!valRes.ok || !valData?.ok) {
+    throw new Error(
+      valData?.error || `Reaction validation failed (${valRes.status}). Ensure API routes are deployed.`
+    );
   }
 
   const effectiveVoterId = valData.voterId || params.voterId;

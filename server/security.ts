@@ -4,6 +4,8 @@ import type { Request, Response } from 'express';
 import { getApps, initializeApp, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
+import path from 'node:path';
+
 // Load Firebase project config safely without JSON import assertion issues in Node 22
 interface FirebaseAppletConfig {
   projectId: string;
@@ -11,17 +13,23 @@ interface FirebaseAppletConfig {
 }
 
 export function loadFirebaseConfig(): FirebaseAppletConfig | null {
-  try {
-    const configUrl = new URL('../firebase-applet-config.json', import.meta.url);
-    const raw = fs.readFileSync(configUrl, 'utf8');
-    const parsed = JSON.parse(raw) as FirebaseAppletConfig;
-    if (!parsed.projectId || parsed.projectId === 'remixed-project-id') {
-      return null;
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    new URL('../firebase-applet-config.json', import.meta.url),
+  ];
+
+  for (const target of candidates) {
+    try {
+      const raw = fs.readFileSync(target, 'utf8');
+      const parsed = JSON.parse(raw) as FirebaseAppletConfig;
+      if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
+        return parsed;
+      }
+    } catch {
+      // try next path
     }
-    return parsed;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 export function getFirebaseAdminApp() {

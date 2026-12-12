@@ -66,14 +66,28 @@ An anonymous social networking platform built as a single-page unified feed for 
   firebase deploy --only firestore:rules,firestore:indexes
   ```
 
-## Production Build & Google Cloud Run Deployment
+## Production Build & Vercel / Cloud Run Deployment
+
+### Deploying to Vercel
+
+This project includes `api/[...route].ts` and `vercel.json` so all `/api/*` validation, reaction, upload preparation, and cleanup cron routes run as Vercel Serverless Functions alongside the static Vite frontend.
+
+1. Push your repository to GitHub and import it in Vercel.
+2. Add these **Environment Variables** in Vercel (**Project Settings → Environment Variables**):
+   - `VITE_SUPABASE_URL`
+   - `VITE_SUPABASE_ANON_KEY`
+   - `SUPABASE_SERVICE_ROLE_KEY` (required for signed uploads and automatic 30-day expired image deletion)
+   - `VOTER_TOKEN_SECRET` (any random 32+ character string)
+   - `CRON_SECRET` (optional secret for Vercel daily cleanup cron)
+3. Run `supabase/storage_policies.sql` in your Supabase SQL Editor so the `darkmonastalks-images` bucket and policies exist.
+4. **Redeploy** on Vercel after adding or changing any `VITE_*` environment variables so Vite rebuilds with them.
+
+### Deploying to Google Cloud Run
 
 ```bash
 npm run build
 NODE_ENV=production npm start
 ```
-
-For Google Cloud Run:
 
 ```bash
 gcloud run deploy dark-monastalks \

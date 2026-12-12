@@ -23,6 +23,7 @@ import {
   fetchServerHealth,
   fetchSinglePost,
 } from '../lib/api';
+import { isSupabaseClientConfigured } from '../lib/supabaseClient';
 import { testFirestoreConnection } from '../lib/firebase';
 import { BrandLogo } from './BrandLogo';
 import { PostComposer } from './PostComposer';
@@ -53,7 +54,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [singleLoading, setSingleLoading] = useState(false);
 
   const [voterId, setVoterId] = useState('');
-  const [storageConfigured, setStorageConfigured] = useState(false);
+  const [storageConfigured, setStorageConfigured] = useState(() => isSupabaseClientConfigured());
   const [activePostsCount, setActivePostsCount] = useState(0);
 
   const [reportTarget, setReportTarget] = useState<{
@@ -69,7 +70,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   useEffect(() => {
     void testFirestoreConnection();
     void ensureVoterId().then(setVoterId);
-    void fetchServerHealth().then((h) => setStorageConfigured(h.storageConfigured));
+    void fetchServerHealth().then((h) => {
+      if (h.ok) setStorageConfigured(h.storageConfigured || isSupabaseClientConfigured());
+    });
     void fetchCommunityStats().then((s) => setActivePostsCount(s.activePostsCount));
   }, []);
 

@@ -7,7 +7,7 @@ import {
   MAX_IMAGES_PER_POST,
   uploadPendingImageToSupabase,
 } from '../lib/imageProcessor';
-import { createPost, validateContentOnServer } from '../lib/api';
+import { createPost, getReadableErrorMessage, validateContentOnServer } from '../lib/api';
 
 interface PostComposerProps {
   settings: ModerationSettings;
@@ -135,7 +135,7 @@ export function PostComposer({
       setAlias(generateAnonymousAlias());
       onPostCreated(created);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to publish post.');
+      setErrorMsg(getReadableErrorMessage(err, 'Unable to publish post.'));
     } finally {
       setIsSubmitting(false);
     }

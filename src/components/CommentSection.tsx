@@ -2,7 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { CornerDownRight, Flag, Loader2, Send } from 'lucide-react';
 import type { CommentItem } from '../types';
 import { formatRelativeTime, generateAnonymousAlias } from '../lib/identity';
-import { createComment, fetchPostComments, validateContentOnServer } from '../lib/api';
+import {
+  createComment,
+  fetchPostComments,
+  getReadableErrorMessage,
+  validateContentOnServer,
+} from '../lib/api';
 
 interface CommentSectionProps {
   postId: string;
@@ -91,7 +96,7 @@ export function CommentSection({
       }
       onCommentAdded();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to post comment.');
+      setError(getReadableErrorMessage(err, 'Unable to post comment.'));
     } finally {
       setSubmitting(false);
     }

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Check, Flag, ImageOff, MessageSquare, Share2, ExternalLink } from 'lucide-react';
 import type { Post, ReactionType } from '../types';
 import { formatRelativeTime, formatRetentionLabel } from '../lib/identity';
-import { fetchUserReaction, togglePostReaction } from '../lib/api';
+import { fetchUserReaction, getReadableErrorMessage, togglePostReaction } from '../lib/api';
 import { CommentSection } from './CommentSection';
 
 interface PostCardProps {
@@ -69,7 +69,7 @@ export function PostCard({
         engagementScore: nextLikes * 2 + nextDislikes + post.commentsCount * 3,
       });
     } catch (err) {
-      setReactionError(err instanceof Error ? err.message : 'Unable to save reaction.');
+      setReactionError(getReadableErrorMessage(err, 'Unable to save reaction.'));
     } finally {
       setReacting(false);
     }

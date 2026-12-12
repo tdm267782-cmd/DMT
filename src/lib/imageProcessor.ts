@@ -114,7 +114,7 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
     }),
   });
 
-  const prepData = (await prepRes.json()) as {
+  let prepData: {
     mode?: 'signed' | 'direct';
     bucket?: string;
     objectKey?: string;
@@ -123,10 +123,19 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
     signedUrl?: string;
     error?: string;
     code?: string;
-  };
+  } | null = null;
 
-  if (!prepRes.ok || !prepData.objectKey || !prepData.publicUrl) {
-    throw new Error(prepData.error || 'Image upload authorization failed.');
+  try {
+    const raw = await prepRes.text();
+    prepData = raw ? JSON.parse(raw) : null;
+  } catch {
+    prepData = null;
+  }
+
+  if (!prepRes.ok || !prepData?.objectKey || !prepData?.publicUrl) {
+    throw new Error(
+      prepData?.error || `Image upload authorization failed (${prepRes.status}).`
+    );
   }
 
   const supabase = getSupabaseClient();
