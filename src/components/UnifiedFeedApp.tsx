@@ -59,6 +59,7 @@ import {
   loadNotificationHistory,
   loadNotificationPreferences,
   loadOwnPostStats,
+  markNotificationTagShown,
   markWelcomeSeen,
   registerNotificationServiceWorker,
   removeOwnPostBaseline,
@@ -159,6 +160,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const notifPrefsRef = useRef(notifPrefs);
   const authorKeyHashRef = useRef(authorKeyHash);
   const autoPushSyncedRef = useRef(false);
+  const sessionStartedAtRef = useRef(Date.now());
 
   useEffect(() => {
     notifPrefsRef.current = notifPrefs;
@@ -174,23 +176,31 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   );
 
   const pushNotification = useCallback(
-    (item: Omit<AppNotification, 'createdAt' | 'read'> & { browserTag?: string }) => {
-      const { browserTag, ...storedItem } = item;
-      setNotifications((prev) => {
-        if (prev.some((n) => n.id === storedItem.id)) {
-          return prev;
-        }
-        const nextItem: AppNotification = {
-          ...storedItem,
-          createdAt: Date.now(),
-          read: false,
-        };
-        const updated = [nextItem, ...prev].slice(0, 60);
-        saveNotificationHistory(updated);
-        return updated;
-      });
+    (
+      item: Omit<AppNotification, 'createdAt' | 'read'> & {
+        browserTag?: string;
+        showOsPopup?: boolean;
+      }
+    ) => {
+      const { browserTag, showOsPopup = true, ...storedItem } = item;
+      const alreadyRecorded = loadNotificationHistory().some((n) => n.id === storedItem.id);
+      if (!alreadyRecorded) {
+        setNotifications((prev) => {
+          if (prev.some((n) => n.id === storedItem.id)) {
+            return prev;
+          }
+          const nextItem: AppNotification = {
+            ...storedItem,
+            createdAt: Date.now(),
+            read: false,
+          };
+          const updated = [nextItem, ...prev].slice(0, 60);
+          saveNotificationHistory(updated);
+          return updated;
+        });
+      }
 
-      if (notifPrefsRef.current.enabled) {
+      if (showOsPopup && !alreadyRecorded && notifPrefsRef.current.enabled) {
         void showBrowserNotification({
           title: storedItem.title,
           body: storedItem.body,
@@ -279,6 +289,29 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            tag?: string;
+            notification?: Omit<AppNotification, 'createdAt' | 'read'> | null;
+          }
+        | undefined;
+      if (!msg || msg.type !== 'DM_PUSH_RECEIVED') return;
+      if (msg.tag) {
+        markNotificationTagShown(msg.tag);
+      }
+      if (msg.notification && msg.notification.postId) {
+        pushNotification({
+          ...msg.notification,
+          showOsPopup: false,
+        });
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
     if (notifPrefsRef.current.enabled || getBrowserNotificationPermission() === 'granted') {
       void registerNotificationServiceWorker();
     }
@@ -287,8 +320,11 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     return () => {
       window.clearInterval(heartbeatTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
     };
-  }, [refreshStats, pruneDeletedNotifications]);
+  }, [refreshStats, pruneDeletedNotifications, pushNotification]);
 
   useEffect(() => {
     if (
@@ -315,6 +351,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     if (!configLoaded || siteConfig.maintenanceMode) return;
 
     let initialized = false;
+    const listenerStartedAt = Date.now();
     const seenPostIds = new Set<string>();
 
     const recentQ = query(
@@ -331,7 +368,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
           for (const docSnap of snap.docs) {
             seenPostIds.add(docSnap.id);
           }
-          initialized = true;
+          if (!snap.metadata.fromCache) {
+            initialized = true;
+          }
           return;
         }
 
@@ -356,6 +395,13 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
           if (seenPostIds.has(docId)) continue;
           seenPostIds.add(docId);
 
+          // Never notify for historical posts (e.g. older posts entering limit(20) when a newer post is deleted)
+          const createdAtMs =
+            typeof d.createdAt?.toMillis === 'function' ? d.createdAt.toMillis() : 0;
+          if (!createdAtMs || createdAtMs < listenerStartedAt - 60_000) {
+            continue;
+          }
+
           if (!prefs.enabled || !prefs.newPosts) continue;
           if (
             authorKeyHashRef.current &&
@@ -376,11 +422,16 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
           pushNotification({
             id: `new_post_${docId}`,
+            browserTag: `new_post_${docId}`,
             type: 'new_post',
             title: `New post by ${alias}`,
             body: snippet,
             postId: docId,
           });
+        }
+
+        for (const docSnap of snap.docs) {
+          seenPostIds.add(docSnap.id);
         }
 
         if (removedCandidates.length > 0) {
@@ -399,7 +450,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     return () => unsubscribe();
   }, [configLoaded, siteConfig.maintenanceMode, pushNotification, removeNotificationsForPost]);
 
-  // Real-time + persistent catch-up listener for likes & comments on the user's own posts
+  // Real-time listener for live likes & comments on the user's own posts
   useEffect(() => {
     if (!configLoaded || siteConfig.maintenanceMode || !authorKeyHash) return;
 
@@ -421,10 +472,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
       const nextLikes = Math.max(0, Number(d.likesCount || 0));
       const nextComments = Math.max(0, Number(d.commentsCount || 0));
-      const prev = statsRecord[docId];
 
+      // On initial pass, always sync baseline silently so opening the site never bursts old notifications
+      if (isInitialPass) {
+        statsRecord[docId] = { likes: nextLikes, comments: nextComments };
+        return;
+      }
+
+      const prev = statsRecord[docId];
       if (!prev) {
-        if (isInitialPass) {
+        const createdAtMs =
+          typeof d.createdAt?.toMillis === 'function' ? d.createdAt.toMillis() : 0;
+        // If an older post appears in a live snapshot without a baseline, seed silently instead of assuming 0
+        if (!createdAtMs || createdAtMs < sessionStartedAtRef.current - 60_000) {
           statsRecord[docId] = { likes: nextLikes, comments: nextComments };
           return;
         }
@@ -440,9 +500,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
       const commentDelta = nextComments - baseline.comments;
       if (commentDelta > 0 && prefs.enabled && prefs.commentsOnMyPosts) {
+        const tag = `comment_${docId}_${nextComments}`;
         pushNotification({
-          id: `comment_${docId}_${nextComments}_${Date.now()}`,
-          browserTag: `comment_${docId}`,
+          id: tag,
+          browserTag: tag,
           type: 'comment',
           title:
             commentDelta === 1
@@ -455,9 +516,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
       const likeDelta = nextLikes - baseline.likes;
       if (likeDelta > 0 && prefs.enabled && prefs.likesOnMyPosts) {
+        const tag = `like_${docId}_${nextLikes}`;
         pushNotification({
-          id: `like_${docId}_${nextLikes}_${Date.now()}`,
-          browserTag: `like_${docId}`,
+          id: tag,
+          browserTag: tag,
           type: 'like',
           title:
             likeDelta === 1 ? 'Your post got a like' : `Your post got ${likeDelta} new likes`,
@@ -469,6 +531,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       if (nextLikes >= 5 && baseline.likes < 5 && prefs.enabled && prefs.milestones) {
         pushNotification({
           id: `milestone_${docId}_5`,
+          browserTag: `milestone_${docId}_5`,
           type: 'milestone',
           title: 'Post milestone reached',
           body: `${postSnippet} just reached 5 likes!`,
@@ -488,7 +551,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
           for (const docSnap of snap.docs) {
             processOwnPost(docSnap.id, docSnap.data(), true);
           }
-          if (snap.docs.length < 100) {
+          if (snap.docs.length < 100 && !snap.metadata.fromCache) {
             for (const trackedId of Object.keys(statsRecord)) {
               if (!activeIds.has(trackedId)) {
                 removeNotificationsForPost(trackedId);
@@ -497,7 +560,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             }
           }
           saveOwnPostStats(statsRecord);
-          initialized = true;
+          if (!snap.metadata.fromCache) {
+            initialized = true;
+          }
           return;
         }
 

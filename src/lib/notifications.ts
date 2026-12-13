@@ -4,8 +4,11 @@ const PREFS_STORAGE_KEY = 'dm_notif_prefs_v1';
 const HISTORY_STORAGE_KEY = 'dm_notifications_v1';
 const WELCOME_SEEN_KEY = 'dm_welcome_seen_v1';
 const OWN_POST_STATS_KEY = 'dm_own_post_stats_v1';
+const SHOWN_OS_TAGS_KEY = 'dm_shown_os_tags_v1';
 const MAX_STORED_NOTIFICATIONS = 60;
 const MAX_TRACKED_OWN_POSTS = 150;
+const MAX_SHOWN_OS_TAGS = 120;
+const SHOWN_TAG_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface OwnPostStatSnapshot {
   likes: number;
@@ -495,6 +498,47 @@ export async function triggerInteractionWebPush(params: {
   }
 }
 
+function loadShownTagMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(SHOWN_OS_TAGS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const cutoff = Date.now() - SHOWN_TAG_TTL_MS;
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && v >= cutoff) {
+        clean[k] = v;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function hasRecentlyShownNotificationTag(tag: string): boolean {
+  if (!tag) return false;
+  const map = loadShownTagMap();
+  return Boolean(map[tag]);
+}
+
+export function markNotificationTagShown(tag: string): void {
+  if (!tag) return;
+  try {
+    const map = loadShownTagMap();
+    map[tag] = Date.now();
+    const entries = Object.entries(map).sort((a, b) => a[1] - b[1]);
+    const trimmed =
+      entries.length > MAX_SHOWN_OS_TAGS
+        ? Object.fromEntries(entries.slice(-MAX_SHOWN_OS_TAGS))
+        : Object.fromEntries(entries);
+    localStorage.setItem(SHOWN_OS_TAGS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function showBrowserNotification(params: {
   title: string;
   body: string;
@@ -506,18 +550,25 @@ export async function showBrowserNotification(params: {
     return false;
   }
 
+  if (params.tag && hasRecentlyShownNotificationTag(params.tag)) {
+    return true;
+  }
+
   const icon = '/assets/aistudio/image_57aafede.png';
   const badge = '/assets/aistudio/favicon.png';
 
   try {
     const reg = await registerNotificationServiceWorker();
     if (reg && reg.active && 'showNotification' in reg) {
-      // Deduplicate against already-displayed notifications (e.g., if Web Push already delivered it)
       if ('getNotifications' in reg) {
         const existing = await reg.getNotifications({ tag: params.tag }).catch(() => []);
-        if (existing.length > 0) return true;
+        if (existing.length > 0) {
+          markNotificationTagShown(params.tag);
+          return true;
+        }
       }
 
+      markNotificationTagShown(params.tag);
       await reg.showNotification(params.title, {
         body: params.body,
         icon,
@@ -532,6 +583,7 @@ export async function showBrowserNotification(params: {
   }
 
   try {
+    markNotificationTagShown(params.tag);
     const notif = new Notification(params.title, {
       body: params.body,
       icon,

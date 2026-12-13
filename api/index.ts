@@ -816,7 +816,7 @@ async function sendWebPushBatch(
   const webpush = await import('web-push');
   webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
 
-  const bodyJson = JSON.stringify(payload);
+  const bodyJson = JSON.stringify({ ...payload, sentAt: String(Date.now()) });
   const expiredIds: string[] = [];
   let sent = 0;
 
@@ -831,7 +831,7 @@ async function sendWebPushBatch(
               keys: { p256dh: row.p256dh, auth: row.auth },
             },
             bodyJson,
-            { TTL: 86400, urgency: 'high' }
+            { TTL: 3600, urgency: 'high' }
           );
           sent += 1;
         } catch (err) {
@@ -1954,8 +1954,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         ? `"${post.content.trim().slice(0, 75)}${post.content.trim().length > 75 ? '...' : ''}"`
         : 'your photo post';
 
+      const countValue = kind === 'like' ? post.likesCount : post.commentsCount;
+      const deterministicTag = `${kind}_${postId}_${countValue}`;
+
       const result = await sendWebPushBatch(admin, rows as VercelPushSubRow[], {
-        id: `${kind}_${postId}_${Date.now()}`,
+        id: deterministicTag,
         type: kind,
         title: kind === 'like' ? 'Your post got a like' : 'New comment on your post',
         body:
@@ -1964,7 +1967,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
             : `Someone commented on ${snippet}.`,
         url: `/post/${postId}`,
         postId,
-        tag: `${kind}_${postId}`,
+        tag: deterministicTag,
       });
 
       sendJson(res, 200, { ok: true, sent: result.sent });

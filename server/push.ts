@@ -342,7 +342,7 @@ async function sendToSubscriptions(
   }
 
   webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
-  const bodyJson = JSON.stringify(payload);
+  const bodyJson = JSON.stringify({ ...payload, sentAt: String(Date.now()) });
   const expiredIds: string[] = [];
   let sent = 0;
   let failed = 0;
@@ -359,7 +359,7 @@ async function sendToSubscriptions(
               keys: { p256dh: row.p256dh, auth: row.auth },
             },
             bodyJson,
-            { TTL: 86400, urgency: 'high' }
+            { TTL: 3600, urgency: 'high' }
           );
           sent += 1;
         } catch (err) {
@@ -491,8 +491,11 @@ export async function dispatchPostInteractionPush(params: {
     ? `"${post.content.trim().slice(0, 75)}${post.content.trim().length > 75 ? '...' : ''}"`
     : 'your photo post';
 
+  const countValue = params.kind === 'like' ? post.likesCount : post.commentsCount;
+  const deterministicTag = `${params.kind}_${params.postId}_${countValue}`;
+
   const result = await sendToSubscriptions(admin, rows as PushSubRow[], {
-    id: `${params.kind}_${params.postId}_${Date.now()}`,
+    id: deterministicTag,
     type: params.kind,
     title: params.kind === 'like' ? 'Your post got a like' : 'New comment on your post',
     body:
@@ -501,7 +504,7 @@ export async function dispatchPostInteractionPush(params: {
         : `Someone commented on ${snippet}.`,
     url: `/post/${params.postId}`,
     postId: params.postId,
-    tag: `${params.kind}_${params.postId}`,
+    tag: deterministicTag,
   });
 
   return { ok: true, sent: result.sent };
