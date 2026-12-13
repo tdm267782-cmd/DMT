@@ -3,8 +3,6 @@ import type { Post } from '../types';
 
 interface CommunityPanelsProps {
   activePostsCount: number;
-  activeUsersCount: number;
-  totalUsersCount: number;
   posts: Post[];
   selectedTopic: string | null;
   retentionDays: number;
@@ -22,8 +20,6 @@ const FALLBACK_GUIDELINES = [
 
 export function CommunityPanels({
   activePostsCount,
-  activeUsersCount,
-  totalUsersCount,
   posts,
   selectedTopic,
   retentionDays,
@@ -62,18 +58,6 @@ export function CommunityPanels({
           </p>
         )}
         <div className="grid grid-cols-2 gap-3">
-          <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
-            <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
-              {activeUsersCount}
-            </div>
-            <div className="text-[11px] text-zinc-500 dark:text-[#A1A1AA]">Active Users</div>
-          </div>
-          <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
-            <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
-              {totalUsersCount}
-            </div>
-            <div className="text-[11px] text-zinc-500 dark:text-[#A1A1AA]">Total Users</div>
-          </div>
           <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
             <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
               {activePostsCount}

@@ -123,8 +123,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [voterId, setVoterId] = useState('');
   const [storageConfigured, setStorageConfigured] = useState(() => isSupabaseClientConfigured());
   const [activePostsCount, setActivePostsCount] = useState(0);
-  const [activeUsersCount, setActiveUsersCount] = useState(1);
-  const [totalUsersCount, setTotalUsersCount] = useState(1);
 
   const [reportTarget, setReportTarget] = useState<{
     targetType: 'post' | 'comment';
@@ -246,8 +244,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const refreshStats = useCallback(async () => {
     const stats = await fetchCommunityStats();
     setActivePostsCount(stats.activePostsCount);
-    setActiveUsersCount(stats.activeUsersCount);
-    setTotalUsersCount(stats.totalUsersCount);
   }, []);
 
   useEffect(() => {
@@ -267,24 +263,52 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     void pruneDeletedNotifications();
 
     const visitorId = getOrCreateVisitorId();
-    void heartbeatVisitorPresence(visitorId).then(() => {
+    let activeMs = 0;
+    let visibleSince = document.visibilityState === 'visible' ? Date.now() : 0;
+
+    const getMaxSessionSec = () => {
+      const now = Date.now();
+      if (visibleSince > 0) {
+        activeMs += now - visibleSince;
+        visibleSince = now;
+      }
+      const sessionSec = Math.floor(activeMs / 1000);
+      let storedMax = 0;
+      try {
+        storedMax = Math.max(0, Number(localStorage.getItem('dm_max_active_sec') || 0) || 0);
+        const nextMax = Math.max(storedMax, sessionSec);
+        if (nextMax > storedMax) {
+          localStorage.setItem('dm_max_active_sec', String(nextMax));
+        }
+        return nextMax;
+      } catch {
+        return sessionSec;
+      }
+    };
+
+    void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
       void refreshStats();
     });
 
     const heartbeatTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void heartbeatVisitorPresence(visitorId).then(() => {
+        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
           void refreshStats();
         });
       }
-    }, 60_000);
+    }, 30_000);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        visibleSince = Date.now();
         setPermissionState(getBrowserNotificationPermission());
-        void heartbeatVisitorPresence(visitorId).then(() => {
+        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
           void refreshStats();
         });
+      } else if (visibleSince > 0) {
+        activeMs += Date.now() - visibleSince;
+        visibleSince = 0;
+        void heartbeatVisitorPresence(visitorId, getMaxSessionSec());
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -1332,8 +1356,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <div className="space-y-4">
                   <CommunityPanels
                     activePostsCount={activePostsCount}
-                    activeUsersCount={activeUsersCount}
-                    totalUsersCount={totalUsersCount}
                     posts={posts}
                     selectedTopic={selectedTopic}
                     retentionDays={siteConfig.postRetentionDays}
@@ -1439,8 +1461,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <aside className="hidden xl:block w-80 shrink-0 sticky top-6">
           <CommunityPanels
             activePostsCount={activePostsCount}
-            activeUsersCount={activeUsersCount}
-            totalUsersCount={totalUsersCount}
             posts={posts}
             selectedTopic={selectedTopic}
             retentionDays={siteConfig.postRetentionDays}

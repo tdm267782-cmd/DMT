@@ -279,10 +279,11 @@ service cloud.firestore {
 
     function isValidVisitor(data, visitorId) {
       return data.keys().hasAll(['visitorId', 'firstSeen', 'lastSeen'])
-        && data.keys().hasOnly(['visitorId', 'firstSeen', 'lastSeen'])
+        && data.keys().hasOnly(['visitorId', 'firstSeen', 'lastSeen', 'maxSessionSec'])
         && data.visitorId is string && data.visitorId == visitorId
         && data.firstSeen is timestamp
-        && data.lastSeen is timestamp;
+        && data.lastSeen is timestamp
+        && (!('maxSessionSec' in data) || (data.maxSessionSec is int && data.maxSessionSec >= 0 && data.maxSessionSec <= 86400));
     }
 
     // -------------------------------------------------------------------------
@@ -435,7 +436,7 @@ service cloud.firestore {
         && incoming().lastSeen == request.time;
       allow update: if isValidId(visitorId)
         && isValidVisitor(incoming(), visitorId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['lastSeen'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastSeen', 'maxSessionSec'])
         && incoming().visitorId == existing().visitorId
         && incoming().firstSeen == existing().firstSeen
         && incoming().lastSeen == request.time;

@@ -310,6 +310,10 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp of the visitor's most recent active heartbeat."
+        },
+        "maxSessionSec": {
+          "type": "integer",
+          "description": "Longest active visible session duration in seconds for this visitor."
         }
       },
       "required": ["visitorId", "firstSeen", "lastSeen"]

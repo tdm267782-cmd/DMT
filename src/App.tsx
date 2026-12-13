@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AdminPage } from './components/AdminPage';
+import { AnalyticsPage } from './components/AnalyticsPage';
 import { UnifiedFeedApp } from './components/UnifiedFeedApp';
 
 export default function App() {
@@ -39,6 +40,10 @@ export default function App() {
           <Route
             path="/adminlogin"
             element={<AdminPage theme={theme} onToggleTheme={toggleTheme} />}
+          />
+          <Route
+            path="/analytics"
+            element={<AnalyticsPage theme={theme} onToggleTheme={toggleTheme} />}
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

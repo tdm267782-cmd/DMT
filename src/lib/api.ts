@@ -728,60 +728,205 @@ export async function submitReport(params: {
 // ---------------------------------------------------------------------------
 const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
 
-export async function heartbeatVisitorPresence(visitorId: string): Promise<void> {
+export async function heartbeatVisitorPresence(
+  visitorId: string,
+  maxSessionSec?: number
+): Promise<void> {
   if (!visitorId) return;
+  const safeMaxSec =
+    typeof maxSessionSec === 'number' && Number.isFinite(maxSessionSec)
+      ? Math.min(86400, Math.max(0, Math.floor(maxSessionSec)))
+      : undefined;
+
   const ref = doc(db, 'visitors', visitorId);
   try {
-    await updateDoc(ref, {
-      lastSeen: serverTimestamp(),
-    });
+    await updateDoc(
+      ref,
+      safeMaxSec !== undefined
+        ? { lastSeen: serverTimestamp(), maxSessionSec: safeMaxSec }
+        : { lastSeen: serverTimestamp() }
+    );
   } catch {
     try {
       await setDoc(ref, {
         visitorId,
         firstSeen: serverTimestamp(),
         lastSeen: serverTimestamp(),
+        ...(safeMaxSec !== undefined ? { maxSessionSec: safeMaxSec } : {}),
       });
     } catch {
-      // Non-critical background presence update
+      // Fallback if Firestore rules haven't been updated yet for maxSessionSec
+      try {
+        await updateDoc(ref, { lastSeen: serverTimestamp() });
+      } catch {
+        try {
+          await setDoc(ref, {
+            visitorId,
+            firstSeen: serverTimestamp(),
+            lastSeen: serverTimestamp(),
+          });
+        } catch {
+          // Non-critical background presence update
+        }
+      }
     }
   }
 }
 
 export async function fetchCommunityStats(): Promise<{
   activePostsCount: number;
-  activeUsersCount: number;
-  totalUsersCount: number;
 }> {
   try {
-    const activeCutoff = Timestamp.fromDate(new Date(Date.now() - ACTIVE_WINDOW_MS));
     const postsQuery = query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR));
-    const totalUsersQuery = query(
-      collection(db, 'visitors'),
-      where('lastSeen', '>=', EPOCH_FLOOR)
-    );
-    const activeUsersQuery = query(
-      collection(db, 'visitors'),
-      where('lastSeen', '>=', activeCutoff)
-    );
-
-    const [postsSnap, totalUsersSnap, activeUsersSnap] = await Promise.all([
-      getCountFromServer(postsQuery),
-      getCountFromServer(totalUsersQuery),
-      getCountFromServer(activeUsersQuery),
-    ]);
-
-    const totalUsersCount = totalUsersSnap.data().count;
-    const activeUsersCount = activeUsersSnap.data().count;
-
+    const postsSnap = await getCountFromServer(postsQuery);
     return {
       activePostsCount: postsSnap.data().count,
-      activeUsersCount: Math.max(1, activeUsersCount),
-      totalUsersCount: Math.max(activeUsersCount, totalUsersCount),
     };
   } catch {
-    return { activePostsCount: 0, activeUsersCount: 1, totalUsersCount: 1 };
+    return { activePostsCount: 0 };
   }
+}
+
+export interface SecretAnalyticsData {
+  activeUsersCount: number;
+  totalUsersCount: number;
+  postsLastHour: number;
+  postsLastWeek: number;
+  postsLastMonth: number;
+  likesLastWeek: number;
+  likesLastMonth: number;
+  maxUserActiveSec: number;
+  avgUserActiveSec: number;
+  peakActiveHour: number | null;
+  peakActiveHourCount: number;
+  hourlyActivity: number[];
+  totalPostsAllTime: number;
+  fetchedAt: Date;
+}
+
+export async function fetchSecretAnalytics(): Promise<SecretAnalyticsData> {
+  const nowMs = Date.now();
+  const activeCutoff = Timestamp.fromDate(new Date(nowMs - ACTIVE_WINDOW_MS));
+  const hourCutoffMs = nowMs - 60 * 60 * 1000;
+  const weekCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const monthCutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const monthCutoff = Timestamp.fromDate(new Date(monthCutoffMs));
+
+  const [
+    activeUsersSnap,
+    totalUsersSnap,
+    totalPostsSnap,
+    monthPostsCountSnap,
+    monthPostsSnap,
+    monthVisitorsSnap,
+  ] = await Promise.all([
+    getCountFromServer(query(collection(db, 'visitors'), where('lastSeen', '>=', activeCutoff))),
+    getCountFromServer(query(collection(db, 'visitors'), where('lastSeen', '>=', EPOCH_FLOOR))),
+    getCountFromServer(query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR))),
+    getCountFromServer(query(collection(db, 'posts'), where('createdAt', '>=', monthCutoff))),
+    getDocs(
+      query(
+        collection(db, 'posts'),
+        where('createdAt', '>=', monthCutoff),
+        orderBy('createdAt', 'desc'),
+        limit(1000)
+      )
+    ),
+    getDocs(
+      query(
+        collection(db, 'visitors'),
+        where('lastSeen', '>=', monthCutoff),
+        orderBy('lastSeen', 'desc'),
+        limit(500)
+      )
+    ),
+  ]);
+
+  let postsLastHour = 0;
+  let postsLastWeek = 0;
+  let postsLastMonthScanned = 0;
+  let likesLastWeek = 0;
+  let likesLastMonth = 0;
+  const hourlyActivity = new Array<number>(24).fill(0);
+
+  for (const docSnap of monthPostsSnap.docs) {
+    const d = docSnap.data();
+    if (d.status === 'removed') continue;
+    const createdAt = d.createdAt instanceof Timestamp ? d.createdAt.toDate() : null;
+    if (!createdAt) continue;
+    const ts = createdAt.getTime();
+    const likes = Math.max(0, Number(d.likesCount || 0));
+
+    if (ts >= monthCutoffMs) {
+      postsLastMonthScanned += 1;
+      likesLastMonth += likes;
+      hourlyActivity[createdAt.getHours()] += 1;
+    }
+    if (ts >= weekCutoffMs) {
+      postsLastWeek += 1;
+      likesLastWeek += likes;
+    }
+    if (ts >= hourCutoffMs) {
+      postsLastHour += 1;
+    }
+  }
+
+  const trackedDurations: number[] = [];
+  const fallbackDurations: number[] = [];
+
+  for (const docSnap of monthVisitorsSnap.docs) {
+    const d = docSnap.data();
+    const lastSeen = d.lastSeen instanceof Timestamp ? d.lastSeen.toDate() : null;
+    const firstSeen = d.firstSeen instanceof Timestamp ? d.firstSeen.toDate() : null;
+    if (lastSeen) {
+      hourlyActivity[lastSeen.getHours()] += 1;
+    }
+    if (typeof d.maxSessionSec === 'number' && Number.isFinite(d.maxSessionSec) && d.maxSessionSec >= 0) {
+      trackedDurations.push(Math.min(86400, Math.floor(d.maxSessionSec)));
+    } else if (lastSeen && firstSeen) {
+      const spanSec = Math.floor((lastSeen.getTime() - firstSeen.getTime()) / 1000);
+      if (spanSec > 0 && spanSec <= 4 * 3600) {
+        fallbackDurations.push(spanSec);
+      }
+    }
+  }
+
+  const durations = trackedDurations.length > 0 ? trackedDurations : fallbackDurations;
+  const maxUserActiveSec = durations.length > 0 ? Math.max(...durations) : 0;
+  const avgUserActiveSec =
+    durations.length > 0
+      ? Math.round(durations.reduce((acc, n) => acc + n, 0) / durations.length)
+      : 0;
+
+  let peakActiveHour: number | null = null;
+  let peakActiveHourCount = 0;
+  for (let h = 0; h < 24; h++) {
+    if (hourlyActivity[h] > peakActiveHourCount) {
+      peakActiveHourCount = hourlyActivity[h];
+      peakActiveHour = h;
+    }
+  }
+
+  const activeUsersCount = activeUsersSnap.data().count;
+  const totalUsersCount = Math.max(activeUsersCount, totalUsersSnap.data().count);
+  const postsLastMonth = Math.max(postsLastMonthScanned, monthPostsCountSnap.data().count);
+
+  return {
+    activeUsersCount,
+    totalUsersCount,
+    postsLastHour,
+    postsLastWeek,
+    postsLastMonth,
+    likesLastWeek,
+    likesLastMonth,
+    maxUserActiveSec,
+    avgUserActiveSec,
+    peakActiveHour,
+    peakActiveHourCount,
+    hourlyActivity,
+    totalPostsAllTime: totalPostsSnap.data().count,
+    fetchedAt: new Date(),
+  };
 }
 
 // ---------------------------------------------------------------------------
