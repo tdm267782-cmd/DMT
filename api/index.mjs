@@ -1,11 +1,6 @@
-import { handleApiRequest, type ApiIncomingMessage } from '../server/routesHandler.ts';
-import type { ServerResponse } from 'node:http';
-
-export default async function handler(
-  req: ApiIncomingMessage,
-  res: ServerResponse
-): Promise<void> {
+export default async function handler(req, res) {
   try {
+    const { handleApiRequest } = await import('./_routes.mjs');
     await handleApiRequest(req, res);
   } catch (err) {
     console.error('[api/index] Unhandled API error:', err);

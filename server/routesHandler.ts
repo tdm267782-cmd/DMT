@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { FieldValue } from 'firebase-admin/firestore';
 import {
   ADMIN_INACTIVITY_MS,
   ADMIN_SESSION_MAX_MS,
@@ -1436,8 +1435,9 @@ export async function handleApiRequest(
 
           // Best-effort Firestore Admin sync if FIREBASE_SERVICE_ACCOUNT_JSON is available
           try {
-            const db = getAdminFirestoreDb();
+            const db = await getAdminFirestoreDb();
             if (db) {
+              const { FieldValue } = await import('firebase-admin/firestore');
               const ref = db.doc(`posts/${id}`);
               if (action === 'delete') {
                 await ref.delete();
@@ -1545,7 +1545,7 @@ export async function handleApiRequest(
         }
 
         try {
-          const db = getAdminFirestoreDb();
+          const db = await getAdminFirestoreDb();
           if (db) {
             const cRef = db.doc(`posts/${postId}/comments/${commentId}`);
             if (action === 'delete') {
@@ -1810,7 +1810,7 @@ export async function handleApiRequest(
 
         // Best-effort merge of legacy Firestore reports if Admin IAM is configured
         try {
-          const db = getAdminFirestoreDb();
+          const db = await getAdminFirestoreDb();
           if (db) {
             const snap = await db.collection('reports').orderBy('createdAt', 'desc').limit(100).get();
             for (const d of snap.docs) {
@@ -1875,7 +1875,7 @@ export async function handleApiRequest(
         });
 
         try {
-          const db = getAdminFirestoreDb();
+          const db = await getAdminFirestoreDb();
           if (db) {
             await db.doc(`reports/${reportId}`).update({ status });
           }
@@ -2018,8 +2018,9 @@ export async function handleApiRequest(
 
         // Best-effort sync of public fields to Firestore if Admin SDK credentials exist
         try {
-          const db = getAdminFirestoreDb();
+          const db = await getAdminFirestoreDb();
           if (db) {
+            const { FieldValue } = await import('firebase-admin/firestore');
             await db.doc('siteConfig/public').set({
               maintenanceMode: patched.controls.maintenanceMode,
               maintenanceMessage: patched.controls.maintenanceMessage,

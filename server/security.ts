@@ -1,10 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Request, Response } from 'express';
-import { cert, getApps, initializeApp, getApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
-
 import path from 'node:path';
 
 // Load Firebase project config safely without JSON import assertion issues in Node 22
@@ -33,29 +29,32 @@ export function loadFirebaseConfig(): FirebaseAppletConfig | null {
   return null;
 }
 
-export function getFirebaseAdminApp() {
+export async function getFirebaseAdminApp() {
   const cfg = loadFirebaseConfig();
-  if (!cfg) return null;
-  if (getApps().length > 0) return getApp();
   const saRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (saRaw) {
-    try {
-      const parsed = JSON.parse(saRaw);
-      return initializeApp({ credential: cert(parsed), projectId: cfg.projectId });
-    } catch {
-      // fallback below
-    }
+  if (!cfg || !saRaw) return null;
+  try {
+    const parsed = JSON.parse(saRaw);
+    const { cert, getApps, initializeApp, getApp } = await import('firebase-admin/app');
+    if (getApps().length > 0) return getApp();
+    return initializeApp({ credential: cert(parsed), projectId: cfg.projectId });
+  } catch {
+    return null;
   }
-  return initializeApp({ projectId: cfg.projectId });
 }
 
-export function getAdminFirestoreDb() {
+export async function getAdminFirestoreDb() {
   const cfg = loadFirebaseConfig();
-  const app = getFirebaseAdminApp();
+  const app = await getFirebaseAdminApp();
   if (!cfg || !app) return null;
-  return cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)'
-    ? getFirestore(app, cfg.firestoreDatabaseId)
-    : getFirestore(app);
+  try {
+    const { getFirestore } = await import('firebase-admin/firestore');
+    return cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)'
+      ? getFirestore(app, cfg.firestoreDatabaseId)
+      : getFirestore(app);
+  } catch {
+    return null;
+  }
 }
 
 // Ephemeral fallback secret if VOTER_TOKEN_SECRET is not set in env
@@ -426,12 +425,13 @@ export async function verifyAdminRequest(req: Request): Promise<{
     return { authorized: false, error: 'Empty bearer token.' };
   }
 
-  const app = getFirebaseAdminApp();
+  const app = await getFirebaseAdminApp();
   if (!app) {
     return { authorized: false, error: 'Firebase project is not configured.' };
   }
 
   try {
+    const { getAuth } = await import('firebase-admin/auth');
     const decoded = await getAuth(app).verifyIdToken(idToken);
     if (!decoded.email || decoded.email_verified !== true) {
       return { authorized: false, error: 'Verified email required for administrator access.' };

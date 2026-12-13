@@ -1,4 +1,3 @@
-import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { deleteSupabaseImages } from './supabase.ts';
 import { getFirebaseAdminApp, loadFirebaseConfig } from './security.ts';
 
@@ -22,7 +21,7 @@ export function getLastCleanupResult(): CleanupResult | null {
 
 export async function runExpiredPostsCleanup(): Promise<CleanupResult> {
   const ranAt = new Date().toISOString();
-  const app = getFirebaseAdminApp();
+  const app = await getFirebaseAdminApp();
   const cfg = loadFirebaseConfig();
 
   if (!app || !cfg) {
@@ -35,13 +34,14 @@ export async function runExpiredPostsCleanup(): Promise<CleanupResult> {
       reactionsDeleted: 0,
       reportsDeleted: 0,
       imagesDeleted: 0,
-      message: 'Firebase configuration unavailable.',
+      message: 'Firebase service account not configured; expired photo posts remain hidden by client & overlay rules.',
     };
     lastCleanupResult = res;
     return res;
   }
 
   try {
+    const { getFirestore, Timestamp } = await import('firebase-admin/firestore');
     const db =
       cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)'
         ? getFirestore(app, cfg.firestoreDatabaseId)
