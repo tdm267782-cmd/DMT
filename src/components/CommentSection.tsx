@@ -31,6 +31,7 @@ export function CommentSection({
   const [replyText, setReplyText] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cooldownUntil, setCooldownUntil] = useState<number>(0);
 
   useEffect(() => {
     let active = true;
@@ -68,18 +69,25 @@ export function CommentSection({
   async function handleSubmit(e: React.FormEvent, parentCommentId: string) {
     e.preventDefault();
     const raw = parentCommentId ? replyText : commentText;
-    if (!raw.trim()) return;
+    if (!raw.trim() || submitting) return;
+
+    const remainingSec = Math.ceil((cooldownUntil - Date.now()) / 1000);
+    if (remainingSec > 0) {
+      setError(`Please wait ${remainingSec}s before posting another comment.`);
+      return;
+    }
 
     setSubmitting(true);
     setError(null);
     try {
+      const resolvedName = authorName.trim().slice(0, 36) || 'Anonymous';
       const validated = await validateContentOnServer({
         kind: 'comment',
         content: raw,
+        authorAlias: resolvedName,
         maxLength: 1000,
       });
 
-      const resolvedName = authorName.trim().slice(0, 36) || 'Anonymous';
       const created = await createComment({
         postId,
         parentCommentId,
@@ -89,6 +97,7 @@ export function CommentSection({
       });
 
       setComments((prev) => [...prev, created]);
+      setCooldownUntil(Date.now() + 8_000);
       if (parentCommentId) {
         setReplyText('');
         setReplyingTo(null);

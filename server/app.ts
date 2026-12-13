@@ -3,6 +3,8 @@ import 'dotenv/config';
 import express from 'express';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
+  checkCooldown,
+  checkDuplicateSubmission,
   checkRateLimit,
   claimAdminCredentials,
   generateVoterId,
@@ -14,6 +16,7 @@ import {
   issueAdminSessionToken,
   loadFirebaseConfig,
   parseCookie,
+  recordCooldown,
   setVoterCookie,
   signVoterId,
   validateReactionTransition,
@@ -73,23 +76,47 @@ export function createApiApp(): express.Express {
   // Server-Side Content & Anti-Spam Validation
   app.post('/api/content/validate', (req, res) => {
     const ip = getClientIp(req);
+    const ipHash = hashIp(ip);
+    const rawCookie = parseCookie(req, 'dm_voter_token');
+    const voterId = verifySignedVoterToken(rawCookie);
+    const sessionKey = voterId ? hashIp(voterId) : ipHash;
     const kind = req.body?.kind === 'comment' ? 'comment' : 'post';
+    const isEdit = Boolean(req.body?.isEdit);
 
-    const limitCheck = checkRateLimit(
-      kind === 'comment' ? 'comment' : 'post',
-      hashIp(ip),
-      kind === 'comment' ? 25 : 10,
-      15 * 60 * 1000
-    );
+    if (!isEdit) {
+      const cooldownMs = kind === 'comment' ? 8_000 : 20_000;
+      const cooldownCheck = checkCooldown(kind, sessionKey, cooldownMs);
+      if (!cooldownCheck.allowed) {
+        res.status(429).json({
+          error: `Please wait ${cooldownCheck.retryAfterSec}s before sending another ${kind}.`,
+        });
+        return;
+      }
 
-    if (!limitCheck.allowed) {
-      res.status(429).json({
-        error: `Too many ${kind}s submitted recently. Please wait ${limitCheck.retryAfterSec}s.`,
-      });
-      return;
+      const limitCheck = checkRateLimit(
+        kind === 'comment' ? 'comment' : 'post',
+        ipHash,
+        kind === 'comment' ? 15 : 8,
+        kind === 'comment' ? 10 * 60 * 1000 : 15 * 60 * 1000
+      );
+
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          error: `Spam protection: too many ${kind}s recently. Please wait ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
     }
 
     const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const authorAlias = typeof req.body?.authorAlias === 'string' ? req.body.authorAlias.trim() : '';
+    if (authorAlias) {
+      if (/(?:https?:\/\/|www\.)\S+/i.test(authorAlias) || /(.)\1{8,}/.test(authorAlias)) {
+        res.status(400).json({ error: 'Display name cannot contain links or spam characters.' });
+        return;
+      }
+    }
+
     const imageUrls = Array.isArray(req.body?.images) ? req.body.images : [];
     const maxLength =
       typeof req.body?.maxLength === 'number'
@@ -115,11 +142,26 @@ export function createApiApp(): express.Express {
     const result = validateUserContent(content, {
       maxLength,
       allowEmpty: kind === 'post' && imageUrls.length > 0,
+      maxLinks: kind === 'comment' ? 3 : 6,
+      maxNewlines: kind === 'comment' ? 6 : 20,
     });
 
     if (!result.ok) {
       res.status(400).json({ error: result.error || 'Validation failed.' });
       return;
+    }
+
+    if (!isEdit && result.sanitized) {
+      const dupCheck = checkDuplicateSubmission(
+        `${kind}:${sessionKey}`,
+        result.sanitized,
+        kind === 'comment' ? 3 : 6
+      );
+      if (!dupCheck.ok) {
+        res.status(429).json({ error: dupCheck.error || 'Duplicate spam blocked.' });
+        return;
+      }
+      recordCooldown(kind, sessionKey);
     }
 
     res.json({

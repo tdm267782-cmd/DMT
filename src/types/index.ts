@@ -1,5 +1,5 @@
-export type FeedSort = 'newest' | 'popular';
-export type FeedTab = 'newest' | 'popular' | 'write';
+export type FeedSort = 'relevant' | 'newest' | 'popular' | 'most_liked' | 'most_commented';
+export type FeedTab = 'home' | 'write' | 'community';
 export type ReactionType = 'like' | 'dislike';
 export type PostType = 'text' | 'photo' | 'text_photo';
 export type ReportReason =

@@ -4,17 +4,19 @@ import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   ArrowLeft,
   Flame,
+  Heart,
   Home,
-  Info,
   Loader2,
   Megaphone,
+  MessageSquare,
   Moon,
   PenSquare,
   Search,
   ShieldAlert,
   Sparkles,
   Sun,
-  X,
+  TrendingUp,
+  Users,
 } from 'lucide-react';
 import type { FeedSort, FeedTab, ModerationSettings, Post, SiteConfig } from '../types';
 import {
@@ -26,8 +28,9 @@ import {
   fetchServerHealth,
   fetchSinglePost,
   fetchSiteConfig,
+  heartbeatVisitorPresence,
 } from '../lib/api';
-import { getAuthorKeyHash } from '../lib/identity';
+import { getAuthorKeyHash, getOrCreateVisitorId } from '../lib/identity';
 import { isSupabaseClientConfigured } from '../lib/supabaseClient';
 import { testFirestoreConnection } from '../lib/firebase';
 import { BrandLogo } from './BrandLogo';
@@ -41,11 +44,20 @@ interface UnifiedFeedAppProps {
   onToggleTheme: () => void;
 }
 
+const HOME_FILTERS: Array<{ id: FeedSort; label: string; icon: typeof Sparkles }> = [
+  { id: 'relevant', label: 'Most Relevant', icon: TrendingUp },
+  { id: 'newest', label: 'Newest', icon: Sparkles },
+  { id: 'popular', label: 'Popular', icon: Flame },
+  { id: 'most_liked', label: 'Most Liked', icon: Heart },
+  { id: 'most_commented', label: 'Most Commented', icon: MessageSquare },
+];
+
 export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const { postId } = useParams<{ postId?: string }>();
   const navigate = useNavigate();
 
-  const [activeTab, setActiveTab] = useState<FeedTab>('newest');
+  const [activeTab, setActiveTab] = useState<FeedTab>('home');
+  const [homeSort, setHomeSort] = useState<FeedSort>('relevant');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
 
@@ -65,18 +77,26 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [voterId, setVoterId] = useState('');
   const [storageConfigured, setStorageConfigured] = useState(() => isSupabaseClientConfigured());
   const [activePostsCount, setActivePostsCount] = useState(0);
+  const [activeUsersCount, setActiveUsersCount] = useState(1);
+  const [totalUsersCount, setTotalUsersCount] = useState(1);
 
   const [reportTarget, setReportTarget] = useState<{
     targetType: 'post' | 'comment';
     targetId: string;
     postId: string;
   } | null>(null);
-  const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
   const [configLoaded, setConfigLoaded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const refreshStats = useCallback(async () => {
+    const stats = await fetchCommunityStats();
+    setActivePostsCount(stats.activePostsCount);
+    setActiveUsersCount(stats.activeUsersCount);
+    setTotalUsersCount(stats.totalUsersCount);
+  }, []);
 
   useEffect(() => {
     void fetchSiteConfig()
@@ -92,8 +112,34 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     void fetchServerHealth().then((h) => {
       if (h.ok) setStorageConfigured(h.storageConfigured || isSupabaseClientConfigured());
     });
-    void fetchCommunityStats().then((s) => setActivePostsCount(s.activePostsCount));
-  }, []);
+
+    const visitorId = getOrCreateVisitorId();
+    void heartbeatVisitorPresence(visitorId).then(() => {
+      void refreshStats();
+    });
+
+    const heartbeatTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void heartbeatVisitorPresence(visitorId).then(() => {
+          void refreshStats();
+        });
+      }
+    }, 60_000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void heartbeatVisitorPresence(visitorId).then(() => {
+          void refreshStats();
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.clearInterval(heartbeatTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [refreshStats]);
 
   useEffect(() => {
     if (siteConfig.siteName) {
@@ -141,16 +187,22 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   }, []);
 
   useEffect(() => {
-    if (!postId && (activeTab === 'newest' || activeTab === 'popular')) {
-      void loadFeed(activeTab);
+    if (!postId && activeTab === 'home') {
+      void loadFeed(homeSort);
     }
-  }, [postId, activeTab, loadFeed]);
+  }, [postId, activeTab, homeSort, loadFeed]);
 
   useEffect(() => {
     if (!postId && activeTab === 'write' && authorKeyHash) {
       void loadMyPosts(authorKeyHash);
     }
   }, [postId, activeTab, authorKeyHash, loadMyPosts]);
+
+  useEffect(() => {
+    if (!postId && activeTab === 'community') {
+      void refreshStats();
+    }
+  }, [postId, activeTab, refreshStats]);
 
   useEffect(() => {
     if (!postId) {
@@ -175,10 +227,11 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   }, [postId]);
 
   async function handleLoadMore() {
-    if (!lastDoc || loadingMore || activeTab === 'write') return;
+    if (!lastDoc || loadingMore || activeTab !== 'home') return;
     setLoadingMore(true);
     try {
-      const res = await fetchPostsPage({ sort: activeTab, lastDoc, pageSize: 12 });
+      const fetchSort: FeedSort = homeSort === 'relevant' ? 'newest' : homeSort;
+      const res = await fetchPostsPage({ sort: fetchSort, lastDoc, pageSize: 12 });
       setPosts((prev) => {
         const seen = new Set(prev.map((p) => p.id));
         return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
@@ -217,6 +270,27 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       });
   }, [posts, searchQuery, selectedTopic]);
 
+  function handleLogoHomeRefresh() {
+    setActiveTab('home');
+    setHomeSort('relevant');
+    setSearchQuery('');
+    setSelectedTopic(null);
+    if (postId) {
+      navigate('/');
+    } else {
+      void loadFeed('relevant');
+    }
+    void refreshStats();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openHomeTab() {
+    setActiveTab('home');
+    setSelectedTopic(null);
+    if (postId) navigate('/');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function openWriteTab() {
     setActiveTab('write');
     setSelectedTopic(null);
@@ -229,10 +303,16 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }
 
+  function openCommunityTab() {
+    setActiveTab('community');
+    if (postId) navigate('/');
+    void refreshStats();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function handleTopicSelection(topic: string | null) {
     setSelectedTopic(topic);
-    setMobileInfoOpen(false);
-    if (activeTab === 'write') setActiveTab('newest');
+    if (activeTab !== 'home') setActiveTab('home');
     if (postId) navigate('/');
   }
 
@@ -305,7 +385,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] pb-20 lg:pb-10">
       {/* Mobile Top Bar (Compact 52px) */}
       <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 dark:bg-[#0F0F0F]/90 backdrop-blur-md border-b border-zinc-200 dark:border-white/[0.08] flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-2.5 min-w-0">
+        <Link
+          to="/"
+          onClick={handleLogoHomeRefresh}
+          className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+          aria-label="Return to Home and refresh feed"
+        >
           <BrandLogo size="sm" logoUrl={siteConfig.logoUrl} alt={siteConfig.siteName} />
           <span className="font-display text-sm font-bold tracking-wider truncate">
             {siteConfig.siteName}
@@ -326,7 +411,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         {/* Desktop Left Sidebar */}
         <aside className="hidden lg:flex flex-col justify-between w-64 shrink-0 sticky top-6 h-[calc(100vh-3rem)] rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-5">
           <div className="space-y-6">
-            <Link to="/" className="flex flex-col items-center text-center gap-3 group">
+            <Link
+              to="/"
+              onClick={handleLogoHomeRefresh}
+              className="flex flex-col items-center text-center gap-3 group cursor-pointer"
+              aria-label="Return to Home and refresh feed"
+            >
               <BrandLogo
                 size="lg"
                 logoUrl={siteConfig.logoUrl}
@@ -334,7 +424,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 className="group-hover:border-[#EF4444]/60 transition-colors"
               />
               <div>
-                <div className="font-display text-base font-bold tracking-wider">
+                <div className="font-display text-base font-bold tracking-wider group-hover:text-[#B91C1C] dark:group-hover:text-[#EF4444] transition-colors">
                   {siteConfig.siteName}
                 </div>
                 {siteConfig.siteSubtitle && (
@@ -350,36 +440,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             <nav aria-label="Primary navigation" className="space-y-1">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedTopic(null);
-                  setActiveTab('newest');
-                  if (postId) navigate('/');
-                }}
+                onClick={openHomeTab}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  !postId && activeTab === 'newest' && !selectedTopic
+                  !postId && activeTab === 'home'
                     ? 'bg-[#B91C1C] text-white'
                     : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
                 }`}
               >
-                <Sparkles className="w-4 h-4 shrink-0" />
-                <span>Newest</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedTopic(null);
-                  setActiveTab('popular');
-                  if (postId) navigate('/');
-                }}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  !postId && activeTab === 'popular' && !selectedTopic
-                    ? 'bg-[#B91C1C] text-white'
-                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
-                }`}
-              >
-                <Flame className="w-4 h-4 shrink-0" />
-                <span>Popular</span>
+                <Home className="w-4 h-4 shrink-0" />
+                <span>Home</span>
               </button>
 
               <button
@@ -399,6 +468,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   }`}
                 />
                 <span>Write a Post</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={openCommunityTab}
+                className={`xl:hidden w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  !postId && activeTab === 'community'
+                    ? 'bg-[#B91C1C] text-white'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#202020]'
+                }`}
+              >
+                <Users className="w-4 h-4 shrink-0" />
+                <span>Community</span>
               </button>
             </nav>
           </div>
@@ -422,10 +504,11 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               <div className="flex items-center justify-between">
                 <Link
                   to="/"
+                  onClick={openHomeTab}
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium hover:border-[#B91C1C]"
                 >
                   <ArrowLeft className="w-4 h-4" />
-                  Back to Unified Feed
+                  Back to Home Feed
                 </Link>
               </div>
 
@@ -453,9 +536,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   </p>
                   <Link
                     to="/"
+                    onClick={openHomeTab}
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
                   >
-                    Return to Feed
+                    Return to Home
                   </Link>
                 </div>
               )}
@@ -469,10 +553,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 </div>
               )}
 
-              {/* Feed Tabs & Search Bar */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                {activeTab !== 'write' && (
-                  <div className="relative flex-1 min-w-0">
+              {/* Home Tab: Search Bar + Top Feed Filter Options */}
+              {activeTab === 'home' && (
+                <div className="space-y-2.5">
+                  <div className="relative">
                     <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="search"
@@ -482,58 +566,38 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                       className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] pl-10 pr-4 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C]"
                     />
                   </div>
-                )}
 
-                <div
-                  role="tablist"
-                  aria-label="Feed navigation tabs"
-                  className={`grid grid-cols-3 p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shrink-0 ${
-                    activeTab === 'write' ? 'w-full' : ''
-                  }`}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'newest'}
-                    onClick={() => setActiveTab('newest')}
-                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      activeTab === 'newest'
-                        ? 'bg-[#B91C1C] text-white shadow-sm'
-                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
-                    }`}
+                  <div
+                    role="tablist"
+                    aria-label="Filter home feed"
+                    className="flex items-center gap-1 overflow-x-auto p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08]"
                   >
-                    Newest
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'popular'}
-                    onClick={() => setActiveTab('popular')}
-                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      activeTab === 'popular'
-                        ? 'bg-[#B91C1C] text-white shadow-sm'
-                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
-                    }`}
-                  >
-                    Popular
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'write'}
-                    onClick={openWriteTab}
-                    className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      activeTab === 'write'
-                        ? 'bg-[#B91C1C] text-white shadow-sm'
-                        : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
-                    }`}
-                  >
-                    Write a Post
-                  </button>
+                    {HOME_FILTERS.map((filter) => {
+                      const Icon = filter.icon;
+                      const active = homeSort === filter.id;
+                      return (
+                        <button
+                          key={filter.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setHomeSort(filter.id)}
+                          className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-[#B91C1C] text-white shadow-sm'
+                              : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span>{filter.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              {/* Write a Post Tab: Composer + Author's Own Posts (Edit / Delete) */}
+              {/* Tab Views */}
               {activeTab === 'write' ? (
                 <div className="space-y-6">
                   <PostComposer
@@ -587,6 +651,20 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                     )}
                   </section>
                 </div>
+              ) : activeTab === 'community' ? (
+                <div className="space-y-4">
+                  <CommunityPanels
+                    activePostsCount={activePostsCount}
+                    activeUsersCount={activeUsersCount}
+                    totalUsersCount={totalUsersCount}
+                    posts={posts}
+                    selectedTopic={selectedTopic}
+                    retentionDays={siteConfig.postRetentionDays}
+                    communityDescription={siteConfig.communityDescription}
+                    guidelines={siteConfig.guidelines}
+                    onSelectTopic={handleTopicSelection}
+                  />
+                </div>
               ) : (
                 <>
                   {selectedTopic && (
@@ -610,7 +688,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                     </div>
                   )}
 
-                  {/* Feed Stream (Newest / Popular — no composer) */}
+                  {/* Home Feed Stream */}
                   {loadingFeed ? (
                     <div className="space-y-4" aria-label="Loading feed">
                       {[0, 1, 2].map((i) => (
@@ -684,6 +762,8 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <aside className="hidden xl:block w-80 shrink-0 sticky top-6">
           <CommunityPanels
             activePostsCount={activePostsCount}
+            activeUsersCount={activeUsersCount}
+            totalUsersCount={totalUsersCount}
             posts={posts}
             selectedTopic={selectedTopic}
             retentionDays={siteConfig.postRetentionDays}
@@ -694,43 +774,22 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         </aside>
       </div>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Navigation (Home, Write a Post, Community) */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[56px] bg-white/95 dark:bg-[#0F0F0F]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] grid grid-cols-4 items-center"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[56px] bg-white/95 dark:bg-[#0F0F0F]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] grid grid-cols-3 items-center"
       >
         <button
           type="button"
-          onClick={() => {
-            setActiveTab('newest');
-            setSelectedTopic(null);
-            if (postId) navigate('/');
-          }}
+          onClick={openHomeTab}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-            !postId && activeTab === 'newest'
+            !postId && activeTab === 'home'
               ? 'text-[#B91C1C] dark:text-[#EF4444]'
               : 'text-zinc-500 dark:text-[#A1A1AA]'
           }`}
         >
           <Home className="w-5 h-5" />
-          <span>Newest</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('popular');
-            setSelectedTopic(null);
-            if (postId) navigate('/');
-          }}
-          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-            !postId && activeTab === 'popular'
-              ? 'text-[#B91C1C] dark:text-[#EF4444]'
-              : 'text-zinc-500 dark:text-[#A1A1AA]'
-          }`}
-        >
-          <Flame className="w-5 h-5" />
-          <span>Popular</span>
+          <span>Home</span>
         </button>
 
         <button
@@ -742,54 +801,29 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               : 'text-zinc-500 dark:text-[#A1A1AA]'
           }`}
         >
-          <PenSquare className="w-5 h-5 text-[#B91C1C] dark:text-[#EF4444]" />
+          <PenSquare
+            className={`w-5 h-5 ${
+              !postId && activeTab === 'write'
+                ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                : 'text-[#B91C1C] dark:text-[#EF4444]'
+            }`}
+          />
           <span className="whitespace-nowrap">Write a Post</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setMobileInfoOpen(true)}
-          className="h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-zinc-500 dark:text-[#A1A1AA]"
+          onClick={openCommunityTab}
+          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+            !postId && activeTab === 'community'
+              ? 'text-[#B91C1C] dark:text-[#EF4444]'
+              : 'text-zinc-500 dark:text-[#A1A1AA]'
+          }`}
         >
-          <Info className="w-5 h-5" />
+          <Users className="w-5 h-5" />
           <span>Community</span>
         </button>
       </nav>
-
-      {/* Mobile Community Drawer */}
-      {mobileInfoOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="lg:hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end"
-          onClick={() => setMobileInfoOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-h-[85vh] overflow-y-auto rounded-t-3xl bg-[#F4F4F5] dark:bg-[#090909] border-t border-zinc-200 dark:border-white/10 p-4 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <span className="font-display text-sm font-bold">Community & Guidelines</span>
-              <button
-                type="button"
-                onClick={() => setMobileInfoOpen(false)}
-                className="p-2 rounded-xl text-zinc-500"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <CommunityPanels
-              activePostsCount={activePostsCount}
-              posts={posts}
-              selectedTopic={selectedTopic}
-              retentionDays={siteConfig.postRetentionDays}
-              communityDescription={siteConfig.communityDescription}
-              guidelines={siteConfig.guidelines}
-              onSelectTopic={handleTopicSelection}
-            />
-          </div>
-        </div>
-      )}
 
       {/* Report Modal */}
       <ReportModal target={reportTarget} onClose={() => setReportTarget(null)} />

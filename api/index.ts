@@ -114,6 +114,69 @@ function checkRateLimit(
   return { allowed: true, retryAfterSec: 0 };
 }
 
+const cooldownMap = new Map<string, number>();
+const userSubmissionHistory = new Map<string, Array<{ hash: string; ts: number }>>();
+const globalSubmissionHistory = new Map<string, number[]>();
+
+function checkCooldown(
+  scope: string,
+  identifier: string,
+  cooldownMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const key = `${scope}:${identifier}`;
+  const last = cooldownMap.get(key);
+  if (last && now - last < cooldownMs) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((cooldownMs - (now - last)) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordCooldown(scope: string, identifier: string): void {
+  cooldownMap.set(`${scope}:${identifier}`, Date.now());
+}
+
+function checkDuplicateSubmission(
+  userKey: string,
+  text: string,
+  minLengthForCheck: number
+): { ok: boolean; error?: string } {
+  const normalized = text.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (normalized.length < minLengthForCheck) return { ok: true };
+
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 24);
+  const now = Date.now();
+
+  const existingUser = (userSubmissionHistory.get(userKey) || []).filter(
+    (entry) => now - entry.ts < 10 * 60 * 1000
+  );
+  if (existingUser.some((entry) => entry.hash === hash)) {
+    return {
+      ok: false,
+      error: 'Duplicate message detected. Please do not post the same content repeatedly.',
+    };
+  }
+
+  const globalHits = (globalSubmissionHistory.get(hash) || []).filter(
+    (ts) => now - ts < 5 * 60 * 1000
+  );
+  if (globalHits.length >= 3) {
+    return {
+      ok: false,
+      error: 'Repetitive spam detected. Please wait or share something original.',
+    };
+  }
+
+  existingUser.push({ hash, ts: now });
+  userSubmissionHistory.set(userKey, existingUser.slice(-20));
+  globalHits.push(now);
+  globalSubmissionHistory.set(hash, globalHits.slice(-10));
+  return { ok: true };
+}
+
 function parseCookie(req: IncomingMessage, name: string): string | undefined {
   const header = req.headers.cookie;
   if (!header) return undefined;
@@ -534,7 +597,7 @@ function validateSiteConfigPayload(raw: Record<string, unknown>) {
 
 function validateUserContent(
   text: string,
-  options: { maxLength: number; allowEmpty?: boolean }
+  options: { maxLength: number; allowEmpty?: boolean; maxLinks?: number; maxNewlines?: number }
 ): { ok: boolean; sanitized: string; topics: string[]; error?: string } {
   const sanitized = text
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
@@ -553,14 +616,43 @@ function validateUserContent(
       error: `Content exceeds maximum length of ${options.maxLength} characters.`,
     };
   }
+  const newlineCount = (sanitized.match(/\n/g) || []).length;
+  if (newlineCount > (options.maxNewlines ?? 20)) {
+    return { ok: false, sanitized: '', topics: [], error: 'Too many line breaks in submission.' };
+  }
   const urlMatches = sanitized.match(/(?:https?:\/\/|www\.)\S+/gi) || [];
-  if (urlMatches.length > 10) {
+  if (urlMatches.length > (options.maxLinks ?? 6)) {
     return { ok: false, sanitized: '', topics: [], error: 'Too many links in a single submission.' };
   }
-  if (/(.)\1{24,}/.test(sanitized)) {
+  if (/(.)\1{10,}/.test(sanitized)) {
     return { ok: false, sanitized: '', topics: [], error: 'Excessive repeated characters detected.' };
   }
+  const words = sanitized.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 6) {
+    let consecutive = 1;
+    for (let i = 1; i < words.length; i++) {
+      if (words[i] === words[i - 1]) {
+        consecutive++;
+        if (consecutive >= 5) {
+          return { ok: false, sanitized: '', topics: [], error: 'Repetitive word spam detected.' };
+        }
+      } else {
+        consecutive = 1;
+      }
+    }
+    if (words.length >= 10) {
+      const freq = new Map<string, number>();
+      for (const w of words) freq.set(w, (freq.get(w) || 0) + 1);
+      const maxCount = Math.max(...freq.values());
+      if (maxCount / words.length >= 0.7) {
+        return { ok: false, sanitized: '', topics: [], error: 'Repetitive spam content detected.' };
+      }
+    }
+  }
   const tagMatches = sanitized.match(/(?:^|\s)#([a-zA-Z0-9_]{2,24})/g) || [];
+  if (tagMatches.length > 8) {
+    return { ok: false, sanitized: '', topics: [], error: 'Too many #hashtags in a single submission.' };
+  }
   const topics = Array.from(
     new Set(tagMatches.map((t) => t.trim().slice(1).toLowerCase()))
   ).slice(0, 5);
@@ -624,23 +716,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     if (route === '/api/content/validate' && method === 'POST') {
       const ip = getClientIp(req);
+      const ipHash = hashIp(ip);
+      const rawCookie = parseCookie(req, VOTER_COOKIE_NAME);
+      const voterId = verifySignedVoterToken(rawCookie);
+      const sessionKey = voterId ? hashIp(voterId) : ipHash;
       const body = await readJsonBody(req);
       const kind = body.kind === 'comment' ? 'comment' : 'post';
+      const isEdit = Boolean(body.isEdit);
 
-      const limitCheck = checkRateLimit(
-        kind === 'comment' ? 'comment' : 'post',
-        hashIp(ip),
-        kind === 'comment' ? 25 : 10,
-        15 * 60 * 1000
-      );
-      if (!limitCheck.allowed) {
-        sendJson(res, 429, {
-          error: `Too many ${kind}s submitted recently. Please wait ${limitCheck.retryAfterSec}s.`,
-        });
-        return;
+      if (!isEdit) {
+        const cooldownMs = kind === 'comment' ? 8_000 : 20_000;
+        const cooldownCheck = checkCooldown(kind, sessionKey, cooldownMs);
+        if (!cooldownCheck.allowed) {
+          sendJson(res, 429, {
+            error: `Please wait ${cooldownCheck.retryAfterSec}s before sending another ${kind}.`,
+          });
+          return;
+        }
+
+        const limitCheck = checkRateLimit(
+          kind === 'comment' ? 'comment' : 'post',
+          ipHash,
+          kind === 'comment' ? 15 : 8,
+          kind === 'comment' ? 10 * 60 * 1000 : 15 * 60 * 1000
+        );
+        if (!limitCheck.allowed) {
+          sendJson(res, 429, {
+            error: `Spam protection: too many ${kind}s recently. Please wait ${limitCheck.retryAfterSec}s.`,
+          });
+          return;
+        }
       }
 
       const content = typeof body.content === 'string' ? body.content : '';
+      const authorAlias = typeof body.authorAlias === 'string' ? body.authorAlias.trim() : '';
+      if (authorAlias) {
+        if (/(?:https?:\/\/|www\.)\S+/i.test(authorAlias) || /(.)\1{8,}/.test(authorAlias)) {
+          sendJson(res, 400, { error: 'Display name cannot contain links or spam characters.' });
+          return;
+        }
+      }
+
       const imageUrls = Array.isArray(body.images) ? body.images : [];
       const maxLength =
         typeof body.maxLength === 'number'
@@ -666,11 +782,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       const result = validateUserContent(content, {
         maxLength,
         allowEmpty: kind === 'post' && imageUrls.length > 0,
+        maxLinks: kind === 'comment' ? 3 : 6,
+        maxNewlines: kind === 'comment' ? 6 : 20,
       });
 
       if (!result.ok) {
         sendJson(res, 400, { error: result.error || 'Validation failed.' });
         return;
+      }
+
+      if (!isEdit && result.sanitized) {
+        const dupCheck = checkDuplicateSubmission(
+          `${kind}:${sessionKey}`,
+          result.sanitized,
+          kind === 'comment' ? 3 : 6
+        );
+        if (!dupCheck.ok) {
+          sendJson(res, 429, { error: dupCheck.error || 'Duplicate spam blocked.' });
+          return;
+        }
+        recordCooldown(kind, sessionKey);
       }
 
       sendJson(res, 200, {

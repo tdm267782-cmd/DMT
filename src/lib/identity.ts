@@ -92,3 +92,18 @@ export async function getAuthorKeyHash(): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
+
+const VISITOR_ID_STORAGE_KEY = 'dm_visitor_id';
+
+export function getOrCreateVisitorId(): string {
+  let id = localStorage.getItem(VISITOR_ID_STORAGE_KEY) || '';
+  if (!/^dm_vis_[a-zA-Z0-9_-]{12,64}$/.test(id)) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    id = `dm_vis_${hex}`;
+    localStorage.setItem(VISITOR_ID_STORAGE_KEY, id);
+  }
+  return id;
+}
+

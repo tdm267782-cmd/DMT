@@ -124,6 +124,91 @@ export function checkRateLimit(
   return { allowed: true, retryAfterSec: 0 };
 }
 
+const cooldownMap = new Map<string, number>();
+const userSubmissionHistory = new Map<string, Array<{ hash: string; ts: number }>>();
+const globalSubmissionHistory = new Map<string, number[]>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, ts] of cooldownMap.entries()) {
+    if (now - ts > 10 * 60 * 1000) cooldownMap.delete(k);
+  }
+  for (const [k, list] of userSubmissionHistory.entries()) {
+    const fresh = list.filter((item) => now - item.ts < 15 * 60 * 1000);
+    if (fresh.length === 0) userSubmissionHistory.delete(k);
+    else userSubmissionHistory.set(k, fresh);
+  }
+  for (const [k, list] of globalSubmissionHistory.entries()) {
+    const fresh = list.filter((ts) => now - ts < 10 * 60 * 1000);
+    if (fresh.length === 0) globalSubmissionHistory.delete(k);
+    else globalSubmissionHistory.set(k, fresh);
+  }
+}, 5 * 60 * 1000).unref();
+
+export function checkCooldown(
+  scope: string,
+  identifier: string,
+  cooldownMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const key = `${scope}:${identifier}`;
+  const last = cooldownMap.get(key);
+  if (last && now - last < cooldownMs) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((cooldownMs - (now - last)) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordCooldown(scope: string, identifier: string): void {
+  cooldownMap.set(`${scope}:${identifier}`, Date.now());
+}
+
+export function checkDuplicateSubmission(
+  userKey: string,
+  text: string,
+  minLengthForCheck: number
+): { ok: boolean; error?: string } {
+  const normalized = text
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (normalized.length < minLengthForCheck) {
+    return { ok: true };
+  }
+
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 24);
+  const now = Date.now();
+
+  const existingUser = (userSubmissionHistory.get(userKey) || []).filter(
+    (entry) => now - entry.ts < 10 * 60 * 1000
+  );
+  if (existingUser.some((entry) => entry.hash === hash)) {
+    return {
+      ok: false,
+      error: 'Duplicate message detected. Please do not post the same content repeatedly.',
+    };
+  }
+
+  const globalHits = (globalSubmissionHistory.get(hash) || []).filter(
+    (ts) => now - ts < 5 * 60 * 1000
+  );
+  if (globalHits.length >= 3) {
+    return {
+      ok: false,
+      error: 'Repetitive spam detected. Please wait or share something original.',
+    };
+  }
+
+  existingUser.push({ hash, ts: now });
+  userSubmissionHistory.set(userKey, existingUser.slice(-20));
+  globalHits.push(now);
+  globalSubmissionHistory.set(hash, globalHits.slice(-10));
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------------------
 // Signed Anonymous Voter Token (Duplicate Reaction Prevention)
 // ---------------------------------------------------------------------------
@@ -208,7 +293,13 @@ export function validateReactionTransition(
 // ---------------------------------------------------------------------------
 export function validateUserContent(
   text: string,
-  options: { maxLength: number; allowEmpty?: boolean; blockedKeywords?: string[] }
+  options: {
+    maxLength: number;
+    allowEmpty?: boolean;
+    blockedKeywords?: string[];
+    maxLinks?: number;
+    maxNewlines?: number;
+  }
 ): { ok: boolean; sanitized: string; topics: string[]; error?: string } {
   if (typeof text !== 'string') {
     return { ok: false, sanitized: '', topics: [], error: 'Invalid text payload.' };
@@ -234,14 +325,46 @@ export function validateUserContent(
     };
   }
 
-  // Anti-spam checks: excessive URL count or single-character flooding
+  const newlineCount = (sanitized.match(/\n/g) || []).length;
+  const maxNewlines = options.maxNewlines ?? 20;
+  if (newlineCount > maxNewlines) {
+    return { ok: false, sanitized: '', topics: [], error: 'Too many line breaks in submission.' };
+  }
+
+  // Anti-spam checks: excessive URL count, repeated characters, repeated word flooding
   const urlMatches = sanitized.match(/(?:https?:\/\/|www\.)\S+/gi) || [];
-  if (urlMatches.length > 10) {
+  const maxLinks = options.maxLinks ?? 6;
+  if (urlMatches.length > maxLinks) {
     return { ok: false, sanitized: '', topics: [], error: 'Too many links in a single submission.' };
   }
 
-  if (/(.)\1{24,}/.test(sanitized)) {
+  if (/(.)\1{10,}/.test(sanitized)) {
     return { ok: false, sanitized: '', topics: [], error: 'Excessive repeated characters detected.' };
+  }
+
+  const words = sanitized.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 6) {
+    let consecutive = 1;
+    for (let i = 1; i < words.length; i++) {
+      if (words[i] === words[i - 1]) {
+        consecutive++;
+        if (consecutive >= 5) {
+          return { ok: false, sanitized: '', topics: [], error: 'Repetitive word spam detected.' };
+        }
+      } else {
+        consecutive = 1;
+      }
+    }
+    if (words.length >= 10) {
+      const freq = new Map<string, number>();
+      for (const w of words) {
+        freq.set(w, (freq.get(w) || 0) + 1);
+      }
+      const maxCount = Math.max(...freq.values());
+      if (maxCount / words.length >= 0.7) {
+        return { ok: false, sanitized: '', topics: [], error: 'Repetitive spam content detected.' };
+      }
+    }
   }
 
   if (options.blockedKeywords && options.blockedKeywords.length > 0) {
@@ -261,6 +384,9 @@ export function validateUserContent(
 
   // Extract up to 5 clean standalone hashtags (ignore URL fragments like https://example.com/#section)
   const tagMatches = sanitized.match(/(?:^|\s)#([a-zA-Z0-9_]{2,24})/g) || [];
+  if (tagMatches.length > 8) {
+    return { ok: false, sanitized: '', topics: [], error: 'Too many #hashtags in a single submission.' };
+  }
   const topics = Array.from(
     new Set(tagMatches.map((tag) => tag.trim().slice(1).toLowerCase()))
   ).slice(0, 5);

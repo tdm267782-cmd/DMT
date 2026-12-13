@@ -12,6 +12,7 @@ import {
   setDoc,
   startAfter,
   Timestamp,
+  updateDoc,
   where,
   writeBatch,
   type DocumentData,
@@ -195,11 +196,14 @@ export async function ensureVoterId(): Promise<string> {
 export async function validateContentOnServer(params: {
   kind: 'post' | 'comment';
   content: string;
+  authorAlias?: string;
   images?: string[];
   maxLength?: number;
+  isEdit?: boolean;
 }): Promise<{ sanitized: string; topics: string[] }> {
   const res = await fetch('/api/content/validate', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
@@ -221,8 +225,16 @@ export async function validateContentOnServer(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Feed Queries (Newest & Popular)
+// Unified Feed Queries (Most Relevant, Newest, Popular, Most Liked, Most Commented)
 // ---------------------------------------------------------------------------
+function computeRelevanceScore(post: Post, nowMs: number): number {
+  const ageHours = Math.max(0, (nowMs - post.createdAt.getTime()) / (1000 * 60 * 60));
+  const engagement =
+    post.likesCount * 2.5 + post.commentsCount * 3.5 + post.dislikesCount * 0.4;
+  const freshnessBoost = ageHours < 6 ? 2.5 : ageHours < 24 ? 1.0 : 0;
+  return (engagement + 1.5 + freshnessBoost) / Math.pow(ageHours + 2, 1.25);
+}
+
 export async function fetchPostsPage(params: {
   sort: FeedSort;
   lastDoc?: QueryDocumentSnapshot<DocumentData> | null;
@@ -236,6 +248,48 @@ export async function fetchPostsPage(params: {
   const colRef = collection(db, 'posts');
 
   try {
+    if (params.sort === 'relevant' && !params.lastDoc) {
+      const recentQ = query(
+        colRef,
+        where('createdAt', '>=', EPOCH_FLOOR),
+        orderBy('createdAt', 'desc'),
+        limit(24)
+      );
+      const engagedQ = query(
+        colRef,
+        where('engagementScore', '>=', 0),
+        orderBy('engagementScore', 'desc'),
+        limit(24)
+      );
+
+      const [recentSnap, engagedSnap] = await Promise.all([
+        getDocs(recentQ),
+        getDocs(engagedQ),
+      ]);
+
+      const nowMs = Date.now();
+      const merged = new Map<string, Post>();
+      for (const docSnap of [...recentSnap.docs, ...engagedSnap.docs]) {
+        if (!merged.has(docSnap.id)) {
+          const mapped = mapPostData(docSnap.id, docSnap.data());
+          if (isPostVisibleInFeed(mapped, nowMs)) {
+            merged.set(docSnap.id, mapped);
+          }
+        }
+      }
+
+      const posts = Array.from(merged.values()).sort(
+        (a, b) => computeRelevanceScore(b, nowMs) - computeRelevanceScore(a, nowMs)
+      );
+
+      return {
+        posts,
+        lastDoc:
+          recentSnap.docs.length > 0 ? recentSnap.docs[recentSnap.docs.length - 1] : null,
+        hasMore: recentSnap.docs.length === 24,
+      };
+    }
+
     const baseQuery =
       params.sort === 'popular'
         ? query(
@@ -245,13 +299,29 @@ export async function fetchPostsPage(params: {
             ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
             limit(pageSize)
           )
-        : query(
-            colRef,
-            where('createdAt', '>=', EPOCH_FLOOR),
-            orderBy('createdAt', 'desc'),
-            ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
-            limit(pageSize)
-          );
+        : params.sort === 'most_liked'
+          ? query(
+              colRef,
+              where('likesCount', '>=', 0),
+              orderBy('likesCount', 'desc'),
+              ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
+              limit(pageSize)
+            )
+          : params.sort === 'most_commented'
+            ? query(
+                colRef,
+                where('commentsCount', '>=', 0),
+                orderBy('commentsCount', 'desc'),
+                ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
+                limit(pageSize)
+              )
+            : query(
+                colRef,
+                where('createdAt', '>=', EPOCH_FLOOR),
+                orderBy('createdAt', 'desc'),
+                ...(params.lastDoc ? [startAfter(params.lastDoc)] : []),
+                limit(pageSize)
+              );
 
     const snap = await getDocs(baseQuery);
     const nowMs = Date.now();
@@ -617,15 +687,63 @@ export async function submitReport(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Community Statistics
+// Community Statistics & Live Visitor Presence
 // ---------------------------------------------------------------------------
-export async function fetchCommunityStats(): Promise<{ activePostsCount: number }> {
+const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
+
+export async function heartbeatVisitorPresence(visitorId: string): Promise<void> {
+  if (!visitorId) return;
+  const ref = doc(db, 'visitors', visitorId);
   try {
-    const q = query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR));
-    const countSnap = await getCountFromServer(q);
-    return { activePostsCount: countSnap.data().count };
+    await updateDoc(ref, {
+      lastSeen: serverTimestamp(),
+    });
   } catch {
-    return { activePostsCount: 0 };
+    try {
+      await setDoc(ref, {
+        visitorId,
+        firstSeen: serverTimestamp(),
+        lastSeen: serverTimestamp(),
+      });
+    } catch {
+      // Non-critical background presence update
+    }
+  }
+}
+
+export async function fetchCommunityStats(): Promise<{
+  activePostsCount: number;
+  activeUsersCount: number;
+  totalUsersCount: number;
+}> {
+  try {
+    const activeCutoff = Timestamp.fromDate(new Date(Date.now() - ACTIVE_WINDOW_MS));
+    const postsQuery = query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR));
+    const totalUsersQuery = query(
+      collection(db, 'visitors'),
+      where('lastSeen', '>=', EPOCH_FLOOR)
+    );
+    const activeUsersQuery = query(
+      collection(db, 'visitors'),
+      where('lastSeen', '>=', activeCutoff)
+    );
+
+    const [postsSnap, totalUsersSnap, activeUsersSnap] = await Promise.all([
+      getCountFromServer(postsQuery),
+      getCountFromServer(totalUsersQuery),
+      getCountFromServer(activeUsersQuery),
+    ]);
+
+    const totalUsersCount = totalUsersSnap.data().count;
+    const activeUsersCount = activeUsersSnap.data().count;
+
+    return {
+      activePostsCount: postsSnap.data().count,
+      activeUsersCount: Math.max(1, activeUsersCount),
+      totalUsersCount: Math.max(activeUsersCount, totalUsersCount),
+    };
+  } catch {
+    return { activePostsCount: 0, activeUsersCount: 1, totalUsersCount: 1 };
   }
 }
 

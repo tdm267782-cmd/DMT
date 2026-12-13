@@ -28,6 +28,7 @@ export function PostComposer({
   const [isCompressing, setIsCompressing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cooldownUntil, setCooldownUntil] = useState<number>(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const maxImages = Math.min(MAX_IMAGES_PER_POST, settings.maxImagesPerPost);
@@ -95,8 +96,15 @@ export function PostComposer({
       return;
     }
 
+    const remainingSec = Math.ceil((cooldownUntil - Date.now()) / 1000);
+    if (remainingSec > 0) {
+      setErrorMsg(`Please wait ${remainingSec}s before publishing another post.`);
+      return;
+    }
+
     setIsSubmitting(true);
     try {
+      const resolvedAuthor = authorName.trim().slice(0, 36) || 'Anonymous';
       const uploadedUrls: string[] = [];
       const uploadedKeys: string[] = [];
 
@@ -109,11 +117,11 @@ export function PostComposer({
       const validated = await validateContentOnServer({
         kind: 'post',
         content: trimmed,
+        authorAlias: resolvedAuthor,
         images: uploadedUrls,
         maxLength: maxLen,
       });
 
-      const resolvedAuthor = authorName.trim().slice(0, 36) || 'Anonymous';
       const created = await createPost({
         authorAlias: resolvedAuthor,
         content: validated.sanitized,
@@ -126,6 +134,7 @@ export function PostComposer({
       pendingImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
       setPendingImages([]);
       setContent('');
+      setCooldownUntil(Date.now() + 20_000);
       onPostCreated(created);
     } catch (err) {
       setErrorMsg(getReadableErrorMessage(err, 'Unable to publish post.'));

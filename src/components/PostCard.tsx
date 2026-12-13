@@ -131,6 +131,7 @@ export function PostCard({
         content: trimmed,
         images: post.images,
         maxLength: 2000,
+        isEdit: true,
       });
 
       const updated = await editOwnPost({

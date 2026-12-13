@@ -277,6 +277,14 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidVisitor(data, visitorId) {
+      return data.keys().hasAll(['visitorId', 'firstSeen', 'lastSeen'])
+        && data.keys().hasOnly(['visitorId', 'firstSeen', 'lastSeen'])
+        && data.visitorId is string && data.visitorId == visitorId
+        && data.firstSeen is timestamp
+        && data.lastSeen is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -284,6 +292,8 @@ service cloud.firestore {
       allow get: if isValidId(postId) && (resource.data.status == 'active' || isAdmin());
       allow list: if (resource.data.createdAt >= timestamp.date(2020, 1, 1)
         || resource.data.engagementScore >= 0
+        || resource.data.likesCount >= 0
+        || resource.data.commentsCount >= 0
         || resource.data.authorKeyHash is string
         || (resource.data.hasExpiry == true && resource.data.expiresAt <= request.time))
         || isAdmin();
@@ -414,6 +424,22 @@ service cloud.firestore {
 
     match /siteConfig/adminAuth {
       allow read, write: if false;
+    }
+
+    match /visitors/{visitorId} {
+      allow get: if isValidId(visitorId);
+      allow list: if resource.data.lastSeen >= timestamp.date(2020, 1, 1);
+      allow create: if isValidId(visitorId)
+        && isValidVisitor(incoming(), visitorId)
+        && incoming().firstSeen == request.time
+        && incoming().lastSeen == request.time;
+      allow update: if isValidId(visitorId)
+        && isValidVisitor(incoming(), visitorId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastSeen'])
+        && incoming().visitorId == existing().visitorId
+        && incoming().firstSeen == existing().firstSeen
+        && incoming().lastSeen == request.time;
+      allow delete: if isAdmin();
     }
   }
 }

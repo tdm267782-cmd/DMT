@@ -3,6 +3,8 @@ import type { Post } from '../types';
 
 interface CommunityPanelsProps {
   activePostsCount: number;
+  activeUsersCount: number;
+  totalUsersCount: number;
   posts: Post[];
   selectedTopic: string | null;
   retentionDays: number;
@@ -15,11 +17,13 @@ const FALLBACK_GUIDELINES = [
   'No harassment, threats, hate speech, or targeted bullying.',
   'Never share private personal details, addresses, or phone numbers.',
   'Text-only posts stay permanently; photo posts purge after 30 days.',
-  'Rate limits and server logs protect against spam and abuse.',
+  'Rate limits and spam filters protect against flooding and abuse.',
 ];
 
 export function CommunityPanels({
   activePostsCount,
+  activeUsersCount,
+  totalUsersCount,
   posts,
   selectedTopic,
   retentionDays,
@@ -58,6 +62,18 @@ export function CommunityPanels({
           </p>
         )}
         <div className="grid grid-cols-2 gap-3">
+          <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
+            <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
+              {activeUsersCount}
+            </div>
+            <div className="text-[11px] text-zinc-500 dark:text-[#A1A1AA]">Active Users</div>
+          </div>
+          <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
+            <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
+              {totalUsersCount}
+            </div>
+            <div className="text-[11px] text-zinc-500 dark:text-[#A1A1AA]">Total Users</div>
+          </div>
           <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] p-3">
             <div className="text-xl font-bold font-mono-tabular text-zinc-900 dark:text-[#F5F5F5]">
               {activePostsCount}

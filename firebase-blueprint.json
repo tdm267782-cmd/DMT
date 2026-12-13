@@ -289,6 +289,30 @@
         "guidelines",
         "updatedAt"
       ]
+    },
+    "Visitor": {
+      "title": "Visitor",
+      "description": "Anonymous browser visitor presence record tracking unique total visitors and currently active users.",
+      "type": "object",
+      "properties": {
+        "visitorId": {
+          "type": "string",
+          "description": "Anonymous browser visitor ID.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "firstSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the visitor's first visit."
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the visitor's most recent active heartbeat."
+        }
+      },
+      "required": ["visitorId", "firstSeen", "lastSeen"]
     }
   },
   "firestore": {
@@ -315,6 +339,10 @@
     "/siteConfig/{docId}": {
       "schema": { "$ref": "#/entities/SiteConfig" },
       "description": "Public site branding/maintenance settings at public, and private admin auth/lock state."
+    },
+    "/visitors/{visitorId}": {
+      "schema": { "$ref": "#/entities/Visitor" },
+      "description": "Anonymous visitor presence records for active user and total visitor counts."
     }
   }
 }
