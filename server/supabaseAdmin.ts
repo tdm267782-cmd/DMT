@@ -202,14 +202,9 @@ export async function getSiteControls(): Promise<{
           dbConfigured: true,
         };
       }
-      // Fail closed into maintenance notice on real unexpected DB errors
       return {
-        controls: {
-          ...DEFAULT_SITE_CONTROLS,
-          maintenanceMode: true,
-          maintenanceMessage: 'Platform configuration check failed temporarily. Please try again shortly.',
-        },
-        schemaReady: true,
+        controls: { ...DEFAULT_SITE_CONTROLS },
+        schemaReady: false,
         dbConfigured: true,
         dbError: error.message,
       };
@@ -231,12 +226,8 @@ export async function getSiteControls(): Promise<{
     };
   } catch (err) {
     return {
-      controls: {
-        ...DEFAULT_SITE_CONTROLS,
-        maintenanceMode: true,
-        maintenanceMessage: 'Platform configuration check is temporarily unavailable.',
-      },
-      schemaReady: true,
+      controls: { ...DEFAULT_SITE_CONTROLS },
+      schemaReady: false,
       dbConfigured: true,
       dbError: err instanceof Error ? err.message : 'Database read failed',
     };

@@ -247,7 +247,7 @@ export function AdminPage(_props: AdminPageProps) {
           void loadSectionData('overview');
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (active) {
           setSession({
             authenticated: false,
@@ -255,6 +255,11 @@ export function AdminPage(_props: AdminPageProps) {
             inactivityTimeoutMs: 30 * 60 * 1000,
             sessionMaxMs: 8 * 60 * 60 * 1000,
           });
+          setLoginError(
+            err instanceof Error
+              ? `Admin API unreachable: ${err.message}`
+              : 'Unable to reach admin session endpoint.'
+          );
         }
       })
       .finally(() => {
