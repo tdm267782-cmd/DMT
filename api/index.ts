@@ -1971,69 +1971,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    if (route === '/api/push/test' && method === 'POST') {
-      const ip = getClientIp(req);
-      const limitCheck = checkRateLimit('push-test', hashIp(ip), 10, 10 * 60 * 1000);
-      if (!limitCheck.allowed) {
-        sendJson(res, 429, {
-          error: `Test notification limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
-        });
-        return;
-      }
-
-      const body = await readJsonBody(req);
-      if (!isValidPushEndpointUrl(body.endpoint)) {
-        sendJson(res, 400, { error: 'Invalid push subscription endpoint.' });
-        return;
-      }
-
-      const vapid = getVapidConfig();
-      if (!vapid.configured) {
-        sendJson(res, 503, {
-          error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.',
-        });
-        return;
-      }
-      const admin = await getPushSupabaseClient();
-      if (!admin) {
-        sendJson(res, 503, { error: 'SUPABASE_SERVICE_ROLE_KEY is not configured on the server.' });
-        return;
-      }
-
-      const { data: rows, error } = await admin
-        .from('push_subscriptions')
-        .select('id, endpoint, endpoint_hash, p256dh, auth, author_key_hash')
-        .eq('endpoint_hash', hashPushEndpoint(body.endpoint.trim()))
-        .limit(1);
-
-      if (error || !rows || rows.length === 0) {
-        sendJson(res, 404, {
-          error: 'This browser is not subscribed yet. Click Enable Notifications first.',
-        });
-        return;
-      }
-
-      const result = await sendWebPushBatch(admin, rows as VercelPushSubRow[], {
-        id: `test_${Date.now()}`,
-        type: 'test',
-        title: 'DARK MONASTALKS',
-        body: 'True Web Push notifications are active on this device!',
-        url: '/',
-        postId: '',
-        tag: `dm_test_${Date.now()}`,
-      });
-
-      if (result.sent === 0) {
-        sendJson(res, 502, {
-          error: 'Push service rejected or expired the subscription. Re-enable notifications.',
-        });
-        return;
-      }
-
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
     sendJson(res, 404, { error: 'API endpoint not found.' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal server error.';

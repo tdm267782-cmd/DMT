@@ -66,7 +66,6 @@ import {
   saveNotificationHistory,
   saveNotificationPreferences,
   saveOwnPostStats,
-  sendServerTestWebPush,
   showBrowserNotification,
   subscribeBrowserToWebPush,
   syncWebPushPreferences,
@@ -718,8 +717,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
   function openNotificationsTab() {
     setActiveTab('notifications');
-    setPermissionState(getBrowserNotificationPermission());
-    void getCurrentPushStatus().then(setPushStatus);
+    setPushMessage(null);
+    const perm = getBrowserNotificationPermission();
+    setPermissionState(perm);
+    void getCurrentPushStatus().then(async (status) => {
+      setPushStatus(status);
+      if (notifPrefsRef.current.enabled && perm === 'granted' && !status.subscribed && status.serverConfigured) {
+        await subscribeBrowserToWebPush({
+          prefs: notifPrefsRef.current,
+          authorKeyHash: authorKeyHashRef.current,
+        });
+        setPushStatus(await getCurrentPushStatus());
+      }
+    });
     void pruneDeletedNotifications();
     if (postId) navigate('/');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -751,7 +761,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             authorKeyHash: authorKeyHashRef.current,
           });
           setPushStatus(await getCurrentPushStatus());
-          if (!res.ok && res.error) {
+          if (!res.ok && res.code === 'PERMISSION_DENIED' && res.error) {
             setPushMessage(res.error);
           }
         }
@@ -783,7 +793,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
           authorKeyHash: authorKeyHashRef.current,
         });
         setPushStatus(await getCurrentPushStatus());
-        if (!res.ok && res.error) {
+        if (!res.ok && res.code === 'PERMISSION_DENIED' && res.error) {
           setPushMessage(res.error);
         }
       } else if (perm === 'denied') {
@@ -794,63 +804,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     } finally {
       setPushBusy(false);
     }
-  }
-
-  async function handleSendTestNotification(): Promise<{ ok: boolean; message: string }> {
-    const perm = await requestBrowserNotificationPermission();
-    setPermissionState(perm);
-    if (perm !== 'granted') {
-      return {
-        ok: false,
-        message: 'Permission not granted yet. Allow notifications in your browser settings.',
-      };
-    }
-
-    let currentPush = await getCurrentPushStatus();
-    if (!currentPush.subscribed && currentPush.serverConfigured) {
-      const subRes = await subscribeBrowserToWebPush({
-        prefs: notifPrefsRef.current,
-        authorKeyHash: authorKeyHashRef.current,
-      });
-      currentPush = await getCurrentPushStatus();
-      setPushStatus(currentPush);
-      if (!subRes.ok && subRes.error) {
-        setPushMessage(subRes.error);
-      }
-    }
-
-    if (currentPush.subscribed) {
-      const serverTest = await sendServerTestWebPush();
-      if (serverTest.ok) {
-        return {
-          ok: true,
-          message: 'Server Web Push dispatched! Check your browser or phone notification tray.',
-        };
-      }
-      const fallbackShown = await showBrowserNotification({
-        title: siteConfig.siteName,
-        body: 'Local browser notification works, though server push reported: ' + (serverTest.error || 'error'),
-        url: '/',
-        tag: `test_${Date.now()}`,
-      });
-      return {
-        ok: fallbackShown,
-        message: serverTest.error || 'Server push test failed.',
-      };
-    }
-
-    const shown = await showBrowserNotification({
-      title: siteConfig.siteName,
-      body: 'Open-tab browser notifications work! Configure VAPID + Supabase for closed-browser Web Push.',
-      url: '/',
-      tag: `test_${Date.now()}`,
-    });
-    return {
-      ok: shown,
-      message: shown
-        ? 'Local test notification shown! (Add server VAPID keys + Supabase SQL table for closed-browser Web Push.)'
-        : 'Could not display test notification in this browser.',
-    };
   }
 
   function handleUpdateNotifPrefs(patch: Partial<NotificationPreferences>) {
@@ -1306,7 +1259,6 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   onToggleMaster={handleToggleNotificationsMaster}
                   onUpdatePrefs={handleUpdateNotifPrefs}
                   onRequestPermission={handleRequestNotificationPermission}
-                  onSendTestNotification={handleSendTestNotification}
                   onMarkRead={handleMarkNotificationRead}
                   onMarkAllRead={handleMarkAllNotificationsRead}
                   onClearAll={handleClearNotifications}

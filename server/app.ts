@@ -41,7 +41,6 @@ import {
   deletePushSubscriptionByEndpoint,
   dispatchNewPostPush,
   dispatchPostInteractionPush,
-  dispatchTestPushToEndpoint,
   getVapidConfig,
   isPushStorageConfigured,
   isValidPushEndpointUrl,
@@ -743,30 +742,6 @@ export function createApiApp(): express.Express {
 
     const result = await dispatchPostInteractionPush({ postId, kind, actorKey });
     res.json(result);
-  });
-
-  app.post('/api/push/test', async (req, res) => {
-    const ip = getClientIp(req);
-    const limitCheck = checkRateLimit('push-test', hashIp(ip), 10, 10 * 60 * 1000);
-    if (!limitCheck.allowed) {
-      res.status(429).json({
-        error: `Test notification limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
-      });
-      return;
-    }
-
-    const endpoint = req.body?.endpoint;
-    if (!isValidPushEndpointUrl(endpoint)) {
-      res.status(400).json({ error: 'Invalid push subscription endpoint.' });
-      return;
-    }
-
-    const result = await dispatchTestPushToEndpoint(endpoint);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    res.json({ ok: true });
   });
 
   return app;

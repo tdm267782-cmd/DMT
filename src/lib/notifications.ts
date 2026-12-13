@@ -495,31 +495,6 @@ export async function triggerInteractionWebPush(params: {
   }
 }
 
-export async function sendServerTestWebPush(): Promise<{ ok: boolean; error?: string }> {
-  if (!isWebPushSupported()) {
-    return { ok: false, error: 'Web Push is unavailable in this browser.' };
-  }
-  try {
-    const reg = await navigator.serviceWorker.getRegistration('/');
-    const sub = reg ? await reg.pushManager.getSubscription() : null;
-    if (!sub) {
-      return { ok: false, error: 'Not subscribed to Web Push yet.' };
-    }
-    const res = await fetch('/api/push/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpoint: sub.endpoint }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Server push test failed.' };
-    }
-    return { ok: true };
-  } catch {
-    return { ok: false, error: 'Unable to reach push server.' };
-  }
-}
-
 export async function showBrowserNotification(params: {
   title: string;
   body: string;
