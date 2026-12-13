@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -657,6 +658,199 @@ function validateUserContent(
     new Set(tagMatches.map((t) => t.trim().slice(1).toLowerCase()))
   ).slice(0, 5);
   return { ok: true, sanitized, topics };
+}
+
+// ---------------------------------------------------------------------------
+// Standard Web Push (VAPID + Supabase) Server Helpers
+// ---------------------------------------------------------------------------
+const pushDispatchMemory = new Map<string, number>();
+
+function getVapidConfig() {
+  const publicKey = stripWrappingQuotes(process.env.VAPID_PUBLIC_KEY || '');
+  const privateKey = stripWrappingQuotes(process.env.VAPID_PRIVATE_KEY || '');
+  const rawSubject = stripWrappingQuotes(process.env.VAPID_SUBJECT || '');
+  const subject =
+    rawSubject && (rawSubject.startsWith('mailto:') || rawSubject.startsWith('https://'))
+      ? rawSubject
+      : 'mailto:admin@monastalks.app';
+
+  const configured =
+    /^[A-Za-z0-9_-]{40,140}={0,2}$/.test(publicKey) &&
+    /^[A-Za-z0-9_-]{20,100}={0,2}$/.test(privateKey);
+
+  return { configured, publicKey, privateKey, subject };
+}
+
+function isPushStorageConfigured(): boolean {
+  return Boolean(getSupabaseUrl() && getSupabaseServiceRoleKey());
+}
+
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  const ipType = net.isIP(lower);
+  if (ipType === 4) {
+    const parts = lower.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (ipType === 6) {
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    return false;
+  }
+  return !lower.includes('.');
+}
+
+function isValidPushEndpointUrl(rawEndpoint: unknown): rawEndpoint is string {
+  if (typeof rawEndpoint !== 'string') return false;
+  const trimmed = rawEndpoint.trim();
+  if (trimmed.length < 16 || trimmed.length > 1024) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return !isPrivateOrBlockedHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function hashPushEndpoint(endpoint: string): string {
+  return crypto.createHash('sha256').update(endpoint).digest('hex');
+}
+
+function isPushMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    String(error.message || '').includes('push_subscriptions') ||
+    String(error.message || '').includes('push_dispatches')
+  );
+}
+
+async function getPushSupabaseClient() {
+  const supabaseUrl = getSupabaseUrl();
+  const serviceKey = getSupabaseServiceRoleKey();
+  if (!supabaseUrl || !serviceKey) return null;
+  const { createClient } = await import('@supabase/supabase-js');
+  return createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+async function fetchFirestorePostForPush(postId: string): Promise<{
+  status: string;
+  authorAlias: string;
+  authorKeyHash: string;
+  content: string;
+  hasImages: boolean;
+  likesCount: number;
+  commentsCount: number;
+} | null> {
+  try {
+    const cfg = loadFirebaseWebConfig();
+    const dbId = cfg.firestoreDatabaseId || '(default)';
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/posts/${encodeURIComponent(postId)}?key=${encodeURIComponent(cfg.apiKey)}`;
+    const res = await fetch(docUrl);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      fields?: {
+        status?: { stringValue?: string };
+        authorAlias?: { stringValue?: string };
+        authorKeyHash?: { stringValue?: string };
+        content?: { stringValue?: string };
+        images?: { arrayValue?: { values?: unknown[] } };
+        likesCount?: { integerValue?: string };
+        commentsCount?: { integerValue?: string };
+      };
+    };
+    const f = json.fields || {};
+    return {
+      status: f.status?.stringValue || 'active',
+      authorAlias: f.authorAlias?.stringValue || 'Anonymous',
+      authorKeyHash: f.authorKeyHash?.stringValue || '',
+      content: f.content?.stringValue || '',
+      hasImages: Array.isArray(f.images?.arrayValue?.values) && f.images.arrayValue.values.length > 0,
+      likesCount: Number(f.likesCount?.integerValue || 0),
+      commentsCount: Number(f.commentsCount?.integerValue || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface VercelPushSubRow {
+  id: string;
+  endpoint: string;
+  endpoint_hash: string;
+  p256dh: string;
+  auth: string;
+  author_key_hash: string | null;
+}
+
+async function sendWebPushBatch(
+  admin: NonNullable<Awaited<ReturnType<typeof getPushSupabaseClient>>>,
+  rows: VercelPushSubRow[],
+  payload: Record<string, string>
+): Promise<{ sent: number; removed: number }> {
+  const vapid = getVapidConfig();
+  if (!vapid.configured || rows.length === 0) {
+    return { sent: 0, removed: 0 };
+  }
+  const webpush = await import('web-push');
+  webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+
+  const bodyJson = JSON.stringify(payload);
+  const expiredIds: string[] = [];
+  let sent = 0;
+
+  for (let i = 0; i < rows.length; i += 25) {
+    const chunk = rows.slice(i, i + 25);
+    await Promise.all(
+      chunk.map(async (row) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: row.endpoint,
+              keys: { p256dh: row.p256dh, auth: row.auth },
+            },
+            bodyJson,
+            { TTL: 86400, urgency: 'high' }
+          );
+          sent += 1;
+        } catch (err) {
+          const statusCode =
+            typeof err === 'object' && err !== null && 'statusCode' in err
+              ? Number((err as { statusCode?: unknown }).statusCode)
+              : 0;
+          if (statusCode === 404 || statusCode === 410) {
+            expiredIds.push(row.id);
+          }
+        }
+      })
+    );
+  }
+
+  if (expiredIds.length > 0) {
+    await admin.from('push_subscriptions').delete().in('id', expiredIds);
+  }
+  return { sent, removed: expiredIds.length };
 }
 
 function resolveRoute(req: VercelRequest): string {
@@ -1460,6 +1654,384 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         sendJson(res, 500, { error: 'Unable to update report status.' });
         return;
       }
+    }
+
+    if (route === '/api/push/public-key' && method === 'GET') {
+      const vapid = getVapidConfig();
+      sendJson(res, 200, {
+        ok: true,
+        configured: vapid.configured && isPushStorageConfigured(),
+        vapidConfigured: vapid.configured,
+        storageReady: isPushStorageConfigured(),
+        publicKey: vapid.configured ? vapid.publicKey : null,
+      });
+      return;
+    }
+
+    if (route === '/api/push/subscribe' && method === 'POST') {
+      const ip = getClientIp(req);
+      const limitCheck = checkRateLimit('push-sub', hashIp(ip), 20, 15 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, {
+          error: `Too many subscription updates. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      const vapid = getVapidConfig();
+      if (!vapid.configured) {
+        sendJson(res, 503, {
+          code: 'VAPID_NOT_CONFIGURED',
+          error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.',
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const sub =
+        body.subscription && typeof body.subscription === 'object'
+          ? (body.subscription as Record<string, unknown>)
+          : null;
+      if (!sub || !isValidPushEndpointUrl(sub.endpoint)) {
+        sendJson(res, 400, { error: 'Invalid browser push subscription endpoint.' });
+        return;
+      }
+
+      const keys =
+        sub.keys && typeof sub.keys === 'object' ? (sub.keys as Record<string, unknown>) : null;
+      const p256dh = typeof keys?.p256dh === 'string' ? keys.p256dh.trim() : '';
+      const auth = typeof keys?.auth === 'string' ? keys.auth.trim() : '';
+      if (!/^[A-Za-z0-9_-]{20,200}={0,2}$/.test(p256dh)) {
+        sendJson(res, 400, { error: 'Invalid push encryption key (p256dh).' });
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{10,100}={0,2}$/.test(auth)) {
+        sendJson(res, 400, { error: 'Invalid push authentication secret.' });
+        return;
+      }
+
+      const rawAuthorHash = typeof body.authorKeyHash === 'string' ? body.authorKeyHash.trim() : '';
+      const authorKeyHash = /^[a-f0-9]{64}$/i.test(rawAuthorHash)
+        ? rawAuthorHash.toLowerCase()
+        : null;
+      const prefs =
+        body.prefs && typeof body.prefs === 'object'
+          ? (body.prefs as Record<string, unknown>)
+          : {};
+
+      const admin = await getPushSupabaseClient();
+      if (!admin) {
+        sendJson(res, 503, {
+          code: 'SUPABASE_ADMIN_UNCONFIGURED',
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to store push subscriptions securely.',
+        });
+        return;
+      }
+
+      const endpoint = sub.endpoint.trim();
+      const { error } = await admin.from('push_subscriptions').upsert(
+        {
+          endpoint,
+          endpoint_hash: hashPushEndpoint(endpoint),
+          p256dh,
+          auth,
+          notify_new_posts: prefs.newPosts === undefined ? true : Boolean(prefs.newPosts),
+          notify_likes: prefs.likesOnMyPosts === undefined ? true : Boolean(prefs.likesOnMyPosts),
+          notify_comments:
+            prefs.commentsOnMyPosts === undefined ? true : Boolean(prefs.commentsOnMyPosts),
+          author_key_hash: authorKeyHash,
+          user_agent: String(req.headers['user-agent'] || '').slice(0, 220),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'endpoint' }
+      );
+
+      if (error) {
+        if (isPushMissingTableError(error)) {
+          sendJson(res, 503, {
+            code: 'PUSH_TABLE_MISSING',
+            error: 'Run supabase/push_subscriptions.sql in your Supabase SQL Editor to enable Web Push.',
+          });
+          return;
+        }
+        sendJson(res, 500, { error: 'Unable to save push subscription.' });
+        return;
+      }
+
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (route === '/api/push/unsubscribe' && method === 'POST') {
+      const ip = getClientIp(req);
+      const limitCheck = checkRateLimit('push-unsub', hashIp(ip), 30, 15 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, {
+          error: `Rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      if (!isValidPushEndpointUrl(body.endpoint)) {
+        sendJson(res, 400, { error: 'Invalid push subscription endpoint.' });
+        return;
+      }
+
+      const admin = await getPushSupabaseClient();
+      if (!admin) {
+        sendJson(res, 503, { error: 'SUPABASE_SERVICE_ROLE_KEY is not configured.' });
+        return;
+      }
+
+      const { error } = await admin
+        .from('push_subscriptions')
+        .delete()
+        .eq('endpoint_hash', hashPushEndpoint(body.endpoint.trim()));
+
+      if (error && !isPushMissingTableError(error)) {
+        sendJson(res, 500, { error: 'Unable to remove push subscription.' });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (route === '/api/push/notify-new-post' && method === 'POST') {
+      const ip = getClientIp(req);
+      const limitCheck = checkRateLimit('push-new-post', hashIp(ip), 15, 15 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, {
+          error: `Push rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+        sendJson(res, 400, { error: 'Invalid post ID.' });
+        return;
+      }
+
+      const vapid = getVapidConfig();
+      const admin = await getPushSupabaseClient();
+      if (!vapid.configured || !admin) {
+        sendJson(res, 200, { ok: true, sent: 0, skippedReason: 'PUSH_NOT_CONFIGURED' });
+        return;
+      }
+
+      const post = await fetchFirestorePostForPush(postId);
+      if (!post || post.status !== 'active') {
+        sendJson(res, 200, { ok: false, sent: 0, skippedReason: 'POST_NOT_FOUND' });
+        return;
+      }
+
+      const eventKey = `new_post:${postId}`;
+      if (pushDispatchMemory.has(eventKey)) {
+        sendJson(res, 200, { ok: true, sent: 0, deduplicated: true });
+        return;
+      }
+      pushDispatchMemory.set(eventKey, Date.now());
+
+      const { error: claimErr } = await admin.from('push_dispatches').insert({ event_key: eventKey });
+      if (claimErr) {
+        if (claimErr.code === '23505') {
+          sendJson(res, 200, { ok: true, sent: 0, deduplicated: true });
+          return;
+        }
+        if (isPushMissingTableError(claimErr)) {
+          sendJson(res, 200, { ok: false, sent: 0, skippedReason: 'PUSH_TABLE_MISSING' });
+          return;
+        }
+      }
+
+      const { data: rows, error: subErr } = await admin
+        .from('push_subscriptions')
+        .select('id, endpoint, endpoint_hash, p256dh, auth, author_key_hash')
+        .eq('notify_new_posts', true)
+        .limit(500);
+
+      if (subErr || !rows || rows.length === 0) {
+        sendJson(res, 200, { ok: true, sent: 0 });
+        return;
+      }
+
+      const targets = (rows as VercelPushSubRow[]).filter(
+        (r) => !post.authorKeyHash || r.author_key_hash !== post.authorKeyHash
+      );
+
+      const snippet = post.content.trim()
+        ? post.content.trim().slice(0, 110) + (post.content.trim().length > 110 ? '...' : '')
+        : post.hasImages
+          ? 'Shared a new photo post.'
+          : 'Published a new post.';
+
+      const result = await sendWebPushBatch(admin, targets, {
+        id: `new_post_${postId}`,
+        type: 'new_post',
+        title: `New post by ${post.authorAlias}`,
+        body: snippet,
+        url: `/post/${postId}`,
+        postId,
+        tag: `new_post_${postId}`,
+      });
+
+      sendJson(res, 200, { ok: true, sent: result.sent });
+      return;
+    }
+
+    if (route === '/api/push/notify-interaction' && method === 'POST') {
+      const ip = getClientIp(req);
+      const ipHash = hashIp(ip);
+      const limitCheck = checkRateLimit('push-interaction', ipHash, 40, 5 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, {
+          error: `Push rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId : '';
+      const kind = body.kind === 'like' || body.kind === 'comment' ? body.kind : null;
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId) || !kind) {
+        sendJson(res, 400, { error: 'Invalid interaction notification request.' });
+        return;
+      }
+
+      const vapid = getVapidConfig();
+      const admin = await getPushSupabaseClient();
+      if (!vapid.configured || !admin) {
+        sendJson(res, 200, { ok: true, sent: 0 });
+        return;
+      }
+
+      const post = await fetchFirestorePostForPush(postId);
+      if (!post || post.status !== 'active' || !post.authorKeyHash) {
+        sendJson(res, 200, { ok: true, sent: 0 });
+        return;
+      }
+      if ((kind === 'like' && post.likesCount <= 0) || (kind === 'comment' && post.commentsCount <= 0)) {
+        sendJson(res, 200, { ok: true, sent: 0 });
+        return;
+      }
+
+      const rawCookie = parseCookie(req, VOTER_COOKIE_NAME);
+      const voterId = verifySignedVoterToken(rawCookie);
+      const actorKey = voterId ? hashIp(voterId) : ipHash;
+      const eventKey =
+        kind === 'like'
+          ? `like:${postId}:${actorKey}`
+          : `comment:${postId}:${post.commentsCount}`;
+
+      if (pushDispatchMemory.has(eventKey)) {
+        sendJson(res, 200, { ok: true, sent: 0, deduplicated: true });
+        return;
+      }
+      pushDispatchMemory.set(eventKey, Date.now());
+
+      const { error: claimErr } = await admin.from('push_dispatches').insert({ event_key: eventKey });
+      if (claimErr) {
+        sendJson(res, 200, { ok: true, sent: 0, deduplicated: claimErr.code === '23505' });
+        return;
+      }
+
+      const col = kind === 'like' ? 'notify_likes' : 'notify_comments';
+      const { data: rows, error: subErr } = await admin
+        .from('push_subscriptions')
+        .select('id, endpoint, endpoint_hash, p256dh, auth, author_key_hash')
+        .eq('author_key_hash', post.authorKeyHash)
+        .eq(col, true)
+        .limit(20);
+
+      if (subErr || !rows || rows.length === 0) {
+        sendJson(res, 200, { ok: true, sent: 0 });
+        return;
+      }
+
+      const snippet = post.content.trim()
+        ? `"${post.content.trim().slice(0, 75)}${post.content.trim().length > 75 ? '...' : ''}"`
+        : 'your photo post';
+
+      const result = await sendWebPushBatch(admin, rows as VercelPushSubRow[], {
+        id: `${kind}_${postId}_${Date.now()}`,
+        type: kind,
+        title: kind === 'like' ? 'Your post got a like' : 'New comment on your post',
+        body:
+          kind === 'like'
+            ? `Someone liked ${snippet}.`
+            : `Someone commented on ${snippet}.`,
+        url: `/post/${postId}`,
+        postId,
+        tag: `${kind}_${postId}`,
+      });
+
+      sendJson(res, 200, { ok: true, sent: result.sent });
+      return;
+    }
+
+    if (route === '/api/push/test' && method === 'POST') {
+      const ip = getClientIp(req);
+      const limitCheck = checkRateLimit('push-test', hashIp(ip), 10, 10 * 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, {
+          error: `Test notification limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      if (!isValidPushEndpointUrl(body.endpoint)) {
+        sendJson(res, 400, { error: 'Invalid push subscription endpoint.' });
+        return;
+      }
+
+      const vapid = getVapidConfig();
+      if (!vapid.configured) {
+        sendJson(res, 503, {
+          error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.',
+        });
+        return;
+      }
+      const admin = await getPushSupabaseClient();
+      if (!admin) {
+        sendJson(res, 503, { error: 'SUPABASE_SERVICE_ROLE_KEY is not configured on the server.' });
+        return;
+      }
+
+      const { data: rows, error } = await admin
+        .from('push_subscriptions')
+        .select('id, endpoint, endpoint_hash, p256dh, auth, author_key_hash')
+        .eq('endpoint_hash', hashPushEndpoint(body.endpoint.trim()))
+        .limit(1);
+
+      if (error || !rows || rows.length === 0) {
+        sendJson(res, 404, {
+          error: 'This browser is not subscribed yet. Click Enable Notifications first.',
+        });
+        return;
+      }
+
+      const result = await sendWebPushBatch(admin, rows as VercelPushSubRow[], {
+        id: `test_${Date.now()}`,
+        type: 'test',
+        title: 'DARK MONASTALKS',
+        body: 'True Web Push notifications are active on this device!',
+        url: '/',
+        postId: '',
+        tag: `dm_test_${Date.now()}`,
+      });
+
+      if (result.sent === 0) {
+        sendJson(res, 502, {
+          error: 'Push service rejected or expired the subscription. Re-enable notifications.',
+        });
+        return;
+      }
+
+      sendJson(res, 200, { ok: true });
+      return;
     }
 
     sendJson(res, 404, { error: 'API endpoint not found.' });

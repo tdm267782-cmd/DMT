@@ -3,23 +3,33 @@ import { Link } from 'react-router-dom';
 import {
   Bell,
   BellOff,
+  BellRing,
   CheckCheck,
   FileText,
   Heart,
+  Loader2,
   MessageSquare,
+  RefreshCw,
+  ShieldAlert,
   SlidersHorizontal,
   Trash2,
   TrendingUp,
 } from 'lucide-react';
 import type { AppNotification, NotificationPreferences } from '../types';
 import { formatRelativeTime } from '../lib/identity';
+import { isIosNonStandalone, type WebPushStatus } from '../lib/notifications';
 
 interface NotificationsPanelProps {
   prefs: NotificationPreferences;
   permissionState: NotificationPermission | 'unsupported';
+  pushStatus: WebPushStatus;
+  pushBusy: boolean;
+  pushMessage: string | null;
   notifications: AppNotification[];
   onToggleMaster: (nextEnabled: boolean) => void;
   onUpdatePrefs: (patch: Partial<NotificationPreferences>) => void;
+  onRequestPermission: () => Promise<void> | void;
+  onSendTestNotification: () => Promise<{ ok: boolean; message: string }>;
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
   onClearAll: () => void;
@@ -73,25 +83,52 @@ function getNotificationIcon(type: AppNotification['type']) {
 export function NotificationsPanel({
   prefs,
   permissionState,
+  pushStatus,
+  pushBusy,
+  pushMessage,
   notifications,
   onToggleMaster,
   onUpdatePrefs,
+  onRequestPermission,
+  onSendTestNotification,
   onMarkRead,
   onMarkAllRead,
   onClearAll,
 }: NotificationsPanelProps) {
   const [manageOpen, setManageOpen] = useState(false);
+  const [testFeedback, setTestFeedback] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const iosNeedsHomeScreen = isIosNonStandalone();
 
-  const permissionNotice =
-    permissionState === 'unsupported'
+  const permissionNotice = iosNeedsHomeScreen
+    ? 'On iPhone/iPad Safari, tap Share → Add to Home Screen and open the app from your Home Screen to enable background Web Push notifications.'
+    : permissionState === 'unsupported'
       ? 'Browser push alerts are unavailable in this browser; in-app notifications still appear below.'
       : permissionState === 'denied'
-        ? 'Browser alerts are blocked in your browser site settings. Allow notifications in Chrome/browser settings to receive popup alerts.'
-        : prefs.enabled && permissionState === 'granted'
-          ? 'Browser & Chrome notifications are active.'
-          : 'Turn on notifications to get browser alerts even while on another tab.';
+        ? 'Browser notifications are blocked. On Chrome/Android, tap the lock or settings icon in your address bar → Permissions → Notifications → Allow, then tap Check Again.'
+        : prefs.enabled && pushStatus.subscribed && permissionState === 'granted'
+          ? 'Web Push notifications are active — you will receive alerts even when this website is closed.'
+          : prefs.enabled && permissionState === 'granted' && !pushStatus.vapidConfigured
+            ? 'In-app and open-tab alerts are active. Add VAPID keys on the server to enable closed-browser background Web Push.'
+            : prefs.enabled && permissionState === 'granted' && !pushStatus.storageReady
+              ? 'In-app alerts are active. Add SUPABASE_SERVICE_ROLE_KEY and run supabase/push_subscriptions.sql for closed-browser Web Push.'
+              : prefs.enabled && permissionState === 'default'
+                ? 'Tap "Enable Notifications" or "Allow Browser Permission" to subscribe to Chrome & phone push alerts.'
+                : 'Click Enable Notifications to receive real-time alerts for new posts, even when the site is closed.';
+
+  async function handleTestClick() {
+    if (testing) return;
+    setTesting(true);
+    setTestFeedback(null);
+    try {
+      const res = await onSendTestNotification();
+      setTestFeedback(res.message);
+    } finally {
+      setTesting(false);
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -109,12 +146,16 @@ export function NotificationsPanel({
                   Notification Settings
                 </h1>
                 <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                  {prefs.enabled ? 'Notifications enabled' : 'Notifications disabled'}
+                  {prefs.enabled
+                    ? pushStatus.subscribed
+                      ? 'Web Push Active (Works When Closed)'
+                      : 'Notifications Enabled'
+                    : 'Notifications Disabled'}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setManageOpen((v) => !v)}
@@ -126,19 +167,22 @@ export function NotificationsPanel({
 
               <button
                 type="button"
-                role="switch"
-                aria-checked={prefs.enabled}
-                aria-label={prefs.enabled ? 'Disable notifications' : 'Enable notifications'}
+                disabled={pushBusy}
                 onClick={() => onToggleMaster(!prefs.enabled)}
-                className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                  prefs.enabled ? 'bg-[#B91C1C]' : 'bg-zinc-300 dark:bg-zinc-700'
+                className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50 ${
+                  prefs.enabled
+                    ? 'bg-zinc-200 dark:bg-[#242424] hover:bg-zinc-300 dark:hover:bg-[#2E2E2E] text-zinc-800 dark:text-zinc-100'
+                    : 'bg-[#B91C1C] hover:bg-[#991B1B] text-white'
                 }`}
               >
-                <span
-                  className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow transition ${
-                    prefs.enabled ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
+                {pushBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : prefs.enabled ? (
+                  <BellOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5" />
+                )}
+                <span>{prefs.enabled ? 'Disable Notifications' : 'Enable Notifications'}</span>
               </button>
             </div>
           </div>
@@ -146,6 +190,82 @@ export function NotificationsPanel({
           <p className="text-xs text-zinc-500 dark:text-[#A1A1AA] leading-relaxed">
             {permissionNotice}
           </p>
+
+          {pushMessage && (
+            <p className="text-xs text-[#B91C1C] dark:text-[#EF4444] leading-relaxed">
+              {pushMessage}
+            </p>
+          )}
+
+          {/* Device / Browser Permission Action Bar */}
+          {!iosNeedsHomeScreen && (
+            <div className="flex flex-wrap items-center gap-2">
+              {permissionState === 'default' && (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={() => void onRequestPermission()}
+                  className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <BellRing className="w-3.5 h-3.5" />
+                  <span>Allow Browser / Phone Permission</span>
+                </button>
+              )}
+
+              {prefs.enabled &&
+                permissionState === 'granted' &&
+                !pushStatus.subscribed &&
+                pushStatus.serverConfigured && (
+                  <button
+                    type="button"
+                    disabled={pushBusy}
+                    onClick={() => void onToggleMaster(true)}
+                    className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <BellRing className="w-3.5 h-3.5" />
+                    <span>Connect Background Web Push</span>
+                  </button>
+                )}
+
+              {permissionState === 'denied' && (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={() => void onRequestPermission()}
+                  className="min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-[#202020] hover:bg-zinc-200 dark:hover:bg-[#2A2A2A] text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#EF4444]" />
+                  <span>Check Permission Again</span>
+                </button>
+              )}
+
+              {permissionState === 'granted' && prefs.enabled && (
+                <button
+                  type="button"
+                  disabled={testing}
+                  onClick={handleTestClick}
+                  className="min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-[#202020] hover:bg-zinc-200 dark:hover:bg-[#2A2A2A] text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <BellRing className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
+                  <span>{testing ? 'Sending...' : 'Send Test Notification'}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {permissionState === 'denied' && !iosNeedsHomeScreen && (
+            <div className="rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 px-3.5 py-2.5 flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Also make sure browser notifications are allowed in your phone Settings → Apps →
+                Chrome → Notifications.
+              </span>
+            </div>
+          )}
+
+          {testFeedback && (
+            <p className="text-xs text-zinc-600 dark:text-zinc-300">{testFeedback}</p>
+          )}
 
           {manageOpen && (
             <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.08] space-y-2.5">
@@ -245,8 +365,8 @@ export function NotificationsPanel({
             </p>
             <p className="text-xs text-zinc-500 dark:text-[#A1A1AA] max-w-sm mx-auto leading-relaxed">
               {prefs.enabled
-                ? 'When new posts are uploaded or someone interacts with your posts, alerts will appear here and in your browser.'
-                : 'Enable notifications above to receive alerts for new posts, comments, and likes.'}
+                ? 'When new posts are uploaded or someone likes or comments on your posts, alerts will appear here and as push notifications.'
+                : 'Click Enable Notifications above to receive push alerts for new posts, comments, and likes.'}
             </p>
           </div>
         ) : (

@@ -24,6 +24,7 @@ import {
   validateContentOnServer,
 } from '../lib/api';
 import { CommentSection } from './CommentSection';
+import { triggerInteractionWebPush } from '../lib/notifications';
 import { HeartLikeButton } from './HeartLikeButton';
 import { DislikeFingerButton } from './DislikeFingerButton';
 import { RichTextWithLinks } from './RichTextWithLinks';
@@ -98,6 +99,9 @@ export function PostCard({
       });
 
       setUserReaction(res.nextReaction);
+      if (res.likesDelta > 0) {
+        void triggerInteractionWebPush({ postId: post.id, kind: 'like' });
+      }
       const nextLikes = Math.max(0, post.likesCount + res.likesDelta);
       const nextDislikes = Math.max(0, post.dislikesCount + res.dislikesDelta);
       onPostUpdated({

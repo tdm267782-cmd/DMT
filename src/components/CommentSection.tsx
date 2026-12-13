@@ -9,6 +9,7 @@ import {
   validateContentOnServer,
 } from '../lib/api';
 import { RichTextWithLinks } from './RichTextWithLinks';
+import { triggerInteractionWebPush } from '../lib/notifications';
 
 interface CommentSectionProps {
   postId: string;
@@ -104,6 +105,7 @@ export function CommentSection({
       } else {
         setCommentText('');
       }
+      void triggerInteractionWebPush({ postId, kind: 'comment' });
       onCommentAdded();
     } catch (err) {
       setError(getReadableErrorMessage(err, 'Unable to post comment.'));

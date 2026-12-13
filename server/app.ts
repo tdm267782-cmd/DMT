@@ -37,6 +37,17 @@ import {
   relayUploadToSupabase,
 } from './supabase.ts';
 import { runExpiredPostsCleanup } from './cleanup.ts';
+import {
+  deletePushSubscriptionByEndpoint,
+  dispatchNewPostPush,
+  dispatchPostInteractionPush,
+  dispatchTestPushToEndpoint,
+  getVapidConfig,
+  isPushStorageConfigured,
+  isValidPushEndpointUrl,
+  upsertPushSubscription,
+  validatePushSubscribeBody,
+} from './push.ts';
 
 let bucketInitialized = false;
 
@@ -613,6 +624,149 @@ export function createApiApp(): express.Express {
     } catch {
       res.status(500).json({ error: 'Unable to update report status.' });
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Standard Web Push (VAPID + Supabase) Endpoints
+  // ---------------------------------------------------------------------------
+  app.get('/api/push/public-key', (_req, res) => {
+    const vapid = getVapidConfig();
+    res.json({
+      ok: true,
+      configured: vapid.configured && isPushStorageConfigured(),
+      vapidConfigured: vapid.configured,
+      storageReady: isPushStorageConfigured(),
+      publicKey: vapid.configured ? vapid.publicKey : null,
+    });
+  });
+
+  app.post('/api/push/subscribe', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('push-sub', hashIp(ip), 20, 15 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Too many subscription updates. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const vapid = getVapidConfig();
+    if (!vapid.configured) {
+      res.status(503).json({
+        code: 'VAPID_NOT_CONFIGURED',
+        error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.',
+      });
+      return;
+    }
+
+    const validated = validatePushSubscribeBody((req.body || {}) as Record<string, unknown>);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const ua = String(req.headers['user-agent'] || '');
+    const saved = await upsertPushSubscription(validated.data, ua);
+    if (!saved.ok) {
+      res.status(saved.status).json({ code: saved.code, error: saved.error });
+      return;
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/unsubscribe', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('push-unsub', hashIp(ip), 30, 15 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const endpoint = req.body?.endpoint;
+    if (!isValidPushEndpointUrl(endpoint)) {
+      res.status(400).json({ error: 'Invalid push subscription endpoint.' });
+      return;
+    }
+
+    const result = await deletePushSubscriptionByEndpoint(endpoint);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/notify-new-post', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('push-new-post', hashIp(ip), 15, 15 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Push rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const postId = typeof req.body?.postId === 'string' ? req.body.postId : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+      res.status(400).json({ error: 'Invalid post ID.' });
+      return;
+    }
+
+    const result = await dispatchNewPostPush(postId);
+    res.json(result);
+  });
+
+  app.post('/api/push/notify-interaction', async (req, res) => {
+    const ip = getClientIp(req);
+    const ipHash = hashIp(ip);
+    const limitCheck = checkRateLimit('push-interaction', ipHash, 40, 5 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Push rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const postId = typeof req.body?.postId === 'string' ? req.body.postId : '';
+    const kind = req.body?.kind === 'like' || req.body?.kind === 'comment' ? req.body.kind : null;
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId) || !kind) {
+      res.status(400).json({ error: 'Invalid interaction notification request.' });
+      return;
+    }
+
+    const rawCookie = parseCookie(req, 'dm_voter_token');
+    const voterId = verifySignedVoterToken(rawCookie);
+    const actorKey = voterId ? hashIp(voterId) : ipHash;
+
+    const result = await dispatchPostInteractionPush({ postId, kind, actorKey });
+    res.json(result);
+  });
+
+  app.post('/api/push/test', async (req, res) => {
+    const ip = getClientIp(req);
+    const limitCheck = checkRateLimit('push-test', hashIp(ip), 10, 10 * 60 * 1000);
+    if (!limitCheck.allowed) {
+      res.status(429).json({
+        error: `Test notification limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const endpoint = req.body?.endpoint;
+    if (!isValidPushEndpointUrl(endpoint)) {
+      res.status(400).json({ error: 'Invalid push subscription endpoint.' });
+      return;
+    }
+
+    const result = await dispatchTestPushToEndpoint(endpoint);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   return app;

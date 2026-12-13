@@ -8,6 +8,7 @@ import {
   uploadPendingImageToSupabase,
 } from '../lib/imageProcessor';
 import { createPost, getReadableErrorMessage, validateContentOnServer } from '../lib/api';
+import { triggerNewPostWebPush } from '../lib/notifications';
 
 interface PostComposerProps {
   settings: ModerationSettings;
@@ -135,6 +136,7 @@ export function PostComposer({
       setPendingImages([]);
       setContent('');
       setCooldownUntil(Date.now() + 20_000);
+      void triggerNewPostWebPush(created.id);
       onPostCreated(created);
     } catch (err) {
       setErrorMsg(getReadableErrorMessage(err, 'Unable to publish post.'));

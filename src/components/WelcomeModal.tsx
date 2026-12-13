@@ -109,7 +109,7 @@ export function WelcomeModal({ siteName, logoUrl, onContinue }: WelcomeModalProp
 
             <p className="text-[11px] text-zinc-500 dark:text-[#A1A1AA] leading-relaxed">
               Get Chrome or browser alerts when new posts go live, or when your posts receive likes
-              and comments.
+              and comments. Your browser will ask permission when you tap Continue.
             </p>
           </div>
 

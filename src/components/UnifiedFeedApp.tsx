@@ -47,20 +47,31 @@ import {
   fetchServerHealth,
   fetchSinglePost,
   fetchSiteConfig,
+  findUnavailablePostIds,
   heartbeatVisitorPresence,
 } from '../lib/api';
 import { getAuthorKeyHash, getOrCreateVisitorId } from '../lib/identity';
 import {
+  closeBrowserNotificationsForPost,
   getBrowserNotificationPermission,
+  getCurrentPushStatus,
   hasSeenWelcome,
   loadNotificationHistory,
   loadNotificationPreferences,
+  loadOwnPostStats,
   markWelcomeSeen,
   registerNotificationServiceWorker,
+  removeOwnPostBaseline,
   requestBrowserNotificationPermission,
   saveNotificationHistory,
   saveNotificationPreferences,
+  saveOwnPostStats,
+  sendServerTestWebPush,
   showBrowserNotification,
+  subscribeBrowserToWebPush,
+  syncWebPushPreferences,
+  unsubscribeBrowserFromWebPush,
+  type WebPushStatus,
 } from '../lib/notifications';
 import { isSupabaseClientConfigured } from '../lib/supabaseClient';
 import { db, testFirestoreConnection } from '../lib/firebase';
@@ -134,10 +145,21 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     () => getBrowserNotificationPermission()
   );
   const [showWelcome, setShowWelcome] = useState<boolean>(() => !hasSeenWelcome());
+  const [pushStatus, setPushStatus] = useState<WebPushStatus>({
+    supported: false,
+    serverConfigured: false,
+    vapidConfigured: false,
+    storageReady: false,
+    subscribed: false,
+    endpoint: null,
+  });
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const notifPrefsRef = useRef(notifPrefs);
   const authorKeyHashRef = useRef(authorKeyHash);
+  const autoPushSyncedRef = useRef(false);
 
   useEffect(() => {
     notifPrefsRef.current = notifPrefs;
@@ -152,29 +174,64 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     [notifications]
   );
 
-  const pushNotification = useCallback((item: Omit<AppNotification, 'createdAt' | 'read'>) => {
-    setNotifications((prev) => {
-      if (prev.some((n) => n.id === item.id)) {
-        return prev;
+  const pushNotification = useCallback(
+    (item: Omit<AppNotification, 'createdAt' | 'read'> & { browserTag?: string }) => {
+      const { browserTag, ...storedItem } = item;
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === storedItem.id)) {
+          return prev;
+        }
+        const nextItem: AppNotification = {
+          ...storedItem,
+          createdAt: Date.now(),
+          read: false,
+        };
+        const updated = [nextItem, ...prev].slice(0, 60);
+        saveNotificationHistory(updated);
+        return updated;
+      });
+
+      if (notifPrefsRef.current.enabled) {
+        void showBrowserNotification({
+          title: storedItem.title,
+          body: storedItem.body,
+          url: `/post/${storedItem.postId}`,
+          tag: browserTag || storedItem.id,
+          postId: storedItem.postId,
+        });
       }
-      const nextItem: AppNotification = {
-        ...item,
-        createdAt: Date.now(),
-        read: false,
-      };
-      const updated = [nextItem, ...prev].slice(0, 60);
+    },
+    []
+  );
+
+  const removeNotificationsForPost = useCallback((deletedPostId: string) => {
+    if (!deletedPostId) return;
+    removeOwnPostBaseline(deletedPostId);
+    setNotifications((prev) => {
+      if (!prev.some((n) => n.postId === deletedPostId)) return prev;
+      const updated = prev.filter((n) => n.postId !== deletedPostId);
       saveNotificationHistory(updated);
       return updated;
     });
+    void closeBrowserNotificationsForPost(deletedPostId);
+  }, []);
 
-    if (notifPrefsRef.current.enabled) {
-      void showBrowserNotification({
-        title: item.title,
-        body: item.body,
-        url: `/post/${item.postId}`,
-        tag: item.id,
-      });
+  const pruneDeletedNotifications = useCallback(async () => {
+    const current = loadNotificationHistory();
+    if (current.length === 0) return;
+    const unavailable = await findUnavailablePostIds(current.map((n) => n.postId));
+    if (unavailable.size === 0) return;
+    for (const badId of unavailable) {
+      removeOwnPostBaseline(badId);
+      void closeBrowserNotificationsForPost(badId);
     }
+    setNotifications((prev) => {
+      const filtered = prev.filter((n) => !unavailable.has(n.postId));
+      if (filtered.length !== prev.length) {
+        saveNotificationHistory(filtered);
+      }
+      return filtered;
+    });
   }, []);
 
   const refreshStats = useCallback(async () => {
@@ -198,6 +255,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     void fetchServerHealth().then((h) => {
       if (h.ok) setStorageConfigured(h.storageConfigured || isSupabaseClientConfigured());
     });
+    void pruneDeletedNotifications();
 
     const visitorId = getOrCreateVisitorId();
     void heartbeatVisitorPresence(visitorId).then(() => {
@@ -214,6 +272,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        setPermissionState(getBrowserNotificationPermission());
         void heartbeatVisitorPresence(visitorId).then(() => {
           void refreshStats();
         });
@@ -224,14 +283,35 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     if (notifPrefsRef.current.enabled || getBrowserNotificationPermission() === 'granted') {
       void registerNotificationServiceWorker();
     }
+    void getCurrentPushStatus().then(setPushStatus);
 
     return () => {
       window.clearInterval(heartbeatTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [refreshStats]);
+  }, [refreshStats, pruneDeletedNotifications]);
 
-  // Real-time listener for newly uploaded posts
+  useEffect(() => {
+    if (
+      !configLoaded ||
+      siteConfig.maintenanceMode ||
+      !authorKeyHash ||
+      !notifPrefs.enabled ||
+      permissionState !== 'granted' ||
+      autoPushSyncedRef.current
+    ) {
+      return;
+    }
+    autoPushSyncedRef.current = true;
+    void subscribeBrowserToWebPush({
+      prefs: notifPrefsRef.current,
+      authorKeyHash,
+    }).then(() => {
+      void getCurrentPushStatus().then(setPushStatus);
+    });
+  }, [configLoaded, siteConfig.maintenanceMode, authorKeyHash, notifPrefs.enabled, permissionState]);
+
+  // Real-time listener for newly uploaded posts and deleted posts
   useEffect(() => {
     if (!configLoaded || siteConfig.maintenanceMode) return;
 
@@ -242,7 +322,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       collection(db, 'posts'),
       where('createdAt', '>=', NOTIF_EPOCH_FLOOR),
       orderBy('createdAt', 'desc'),
-      limit(15)
+      limit(20)
     );
 
     const unsubscribe = onSnapshot(
@@ -257,15 +337,27 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         }
 
         const prefs = notifPrefsRef.current;
+        const removedCandidates: string[] = [];
+
         for (const change of snap.docChanges()) {
-          if (change.type !== 'added') continue;
           const docId = change.doc.id;
+          const d = change.doc.data();
+
+          if (change.type === 'removed') {
+            removedCandidates.push(docId);
+            continue;
+          }
+
+          if (d.status === 'removed') {
+            removeNotificationsForPost(docId);
+            continue;
+          }
+
+          if (change.type !== 'added') continue;
           if (seenPostIds.has(docId)) continue;
           seenPostIds.add(docId);
 
           if (!prefs.enabled || !prefs.newPosts) continue;
-          const d = change.doc.data();
-          if (d.status === 'removed') continue;
           if (
             authorKeyHashRef.current &&
             typeof d.authorKeyHash === 'string' &&
@@ -291,6 +383,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             postId: docId,
           });
         }
+
+        if (removedCandidates.length > 0) {
+          void findUnavailablePostIds(removedCandidates).then((missing) => {
+            for (const missingId of missing) {
+              removeNotificationsForPost(missingId);
+            }
+          });
+        }
       },
       () => {
         // Keep feed working smoothly if background listener fails
@@ -298,91 +398,135 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     );
 
     return () => unsubscribe();
-  }, [configLoaded, siteConfig.maintenanceMode, pushNotification]);
+  }, [configLoaded, siteConfig.maintenanceMode, pushNotification, removeNotificationsForPost]);
 
-  // Real-time listener for likes & comments on the user's own posts
+  // Real-time + persistent catch-up listener for likes & comments on the user's own posts
   useEffect(() => {
     if (!configLoaded || siteConfig.maintenanceMode || !authorKeyHash) return;
 
     let initialized = false;
-    const ownStats = new Map<string, { likes: number; comments: number }>();
+    const statsRecord = loadOwnPostStats();
 
     const ownQ = query(
       collection(db, 'posts'),
       where('authorKeyHash', '==', authorKeyHash),
-      limit(25)
+      limit(100)
     );
+
+    const processOwnPost = (docId: string, d: DocumentData, isInitialPass: boolean) => {
+      if (d.status === 'removed') {
+        removeNotificationsForPost(docId);
+        delete statsRecord[docId];
+        return;
+      }
+
+      const nextLikes = Math.max(0, Number(d.likesCount || 0));
+      const nextComments = Math.max(0, Number(d.commentsCount || 0));
+      const prev = statsRecord[docId];
+
+      if (!prev) {
+        if (isInitialPass) {
+          statsRecord[docId] = { likes: nextLikes, comments: nextComments };
+          return;
+        }
+        statsRecord[docId] = { likes: 0, comments: 0 };
+      }
+
+      const baseline = statsRecord[docId];
+      const prefs = notifPrefsRef.current;
+      const rawText = String(d.content || '').trim();
+      const postSnippet = rawText
+        ? `"${rawText.slice(0, 75)}${rawText.length > 75 ? '...' : ''}"`
+        : 'your photo post';
+
+      const commentDelta = nextComments - baseline.comments;
+      if (commentDelta > 0 && prefs.enabled && prefs.commentsOnMyPosts) {
+        pushNotification({
+          id: `comment_${docId}_${nextComments}_${Date.now()}`,
+          browserTag: `comment_${docId}`,
+          type: 'comment',
+          title:
+            commentDelta === 1
+              ? 'New comment on your post'
+              : `${commentDelta} new comments on your post`,
+          body: `Someone commented on ${postSnippet}.`,
+          postId: docId,
+        });
+      }
+
+      const likeDelta = nextLikes - baseline.likes;
+      if (likeDelta > 0 && prefs.enabled && prefs.likesOnMyPosts) {
+        pushNotification({
+          id: `like_${docId}_${nextLikes}_${Date.now()}`,
+          browserTag: `like_${docId}`,
+          type: 'like',
+          title:
+            likeDelta === 1 ? 'Your post got a like' : `Your post got ${likeDelta} new likes`,
+          body: `Someone liked ${postSnippet}.`,
+          postId: docId,
+        });
+      }
+
+      if (nextLikes >= 5 && baseline.likes < 5 && prefs.enabled && prefs.milestones) {
+        pushNotification({
+          id: `milestone_${docId}_5`,
+          type: 'milestone',
+          title: 'Post milestone reached',
+          body: `${postSnippet} just reached 5 likes!`,
+          postId: docId,
+        });
+      }
+
+      statsRecord[docId] = { likes: nextLikes, comments: nextComments };
+    };
 
     const unsubscribe = onSnapshot(
       ownQ,
       (snap) => {
+        const activeIds = new Set(snap.docs.map((s) => s.id));
+
         if (!initialized) {
           for (const docSnap of snap.docs) {
-            const d = docSnap.data();
-            ownStats.set(docSnap.id, {
-              likes: Number(d.likesCount || 0),
-              comments: Number(d.commentsCount || 0),
-            });
+            processOwnPost(docSnap.id, docSnap.data(), true);
           }
+          if (snap.docs.length < 100) {
+            for (const trackedId of Object.keys(statsRecord)) {
+              if (!activeIds.has(trackedId)) {
+                removeNotificationsForPost(trackedId);
+                delete statsRecord[trackedId];
+              }
+            }
+          }
+          saveOwnPostStats(statsRecord);
           initialized = true;
           return;
         }
 
-        const prefs = notifPrefsRef.current;
+        const removedCandidates: string[] = [];
         for (const change of snap.docChanges()) {
-          const docId = change.doc.id;
-          const d = change.doc.data();
-          const nextLikes = Number(d.likesCount || 0);
-          const nextComments = Number(d.commentsCount || 0);
-          const prev = ownStats.get(docId);
-
-          if (!prev) {
-            ownStats.set(docId, { likes: nextLikes, comments: nextComments });
+          if (change.type === 'removed') {
+            if (snap.docs.length < 100) {
+              removeNotificationsForPost(change.doc.id);
+              delete statsRecord[change.doc.id];
+            } else {
+              removedCandidates.push(change.doc.id);
+            }
             continue;
           }
-
-          const rawText = String(d.content || '').trim();
-          const postSnippet = rawText
-            ? `"${rawText.slice(0, 75)}${rawText.length > 75 ? '...' : ''}"`
-            : 'your photo post';
-
-          if (nextComments > prev.comments && prefs.enabled && prefs.commentsOnMyPosts) {
-            pushNotification({
-              id: `comment_${docId}_${nextComments}`,
-              type: 'comment',
-              title: 'New comment on your post',
-              body: `Someone commented on ${postSnippet}.`,
-              postId: docId,
-            });
-          }
-
-          if (nextLikes > prev.likes && prefs.enabled && prefs.likesOnMyPosts) {
-            pushNotification({
-              id: `like_${docId}_${nextLikes}`,
-              type: 'like',
-              title: 'Your post got a like',
-              body: `Someone liked ${postSnippet}.`,
-              postId: docId,
-            });
-          }
-
-          if (
-            nextLikes >= 5 &&
-            prev.likes < 5 &&
-            prefs.enabled &&
-            prefs.milestones
-          ) {
-            pushNotification({
-              id: `milestone_${docId}_5`,
-              type: 'milestone',
-              title: 'Post milestone reached',
-              body: `${postSnippet} just reached 5 likes!`,
-              postId: docId,
-            });
-          }
-
-          ownStats.set(docId, { likes: nextLikes, comments: nextComments });
+          processOwnPost(change.doc.id, change.doc.data(), false);
         }
+
+        if (removedCandidates.length > 0) {
+          void findUnavailablePostIds(removedCandidates).then((missing) => {
+            for (const missingId of missing) {
+              removeNotificationsForPost(missingId);
+              delete statsRecord[missingId];
+            }
+            saveOwnPostStats(statsRecord);
+          });
+        }
+
+        saveOwnPostStats(statsRecord);
       },
       () => {
         // Silent background fallback
@@ -390,7 +534,13 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     );
 
     return () => unsubscribe();
-  }, [configLoaded, siteConfig.maintenanceMode, authorKeyHash, pushNotification]);
+  }, [
+    configLoaded,
+    siteConfig.maintenanceMode,
+    authorKeyHash,
+    pushNotification,
+    removeNotificationsForPost,
+  ]);
 
   useEffect(() => {
     if (siteConfig.siteName) {
@@ -464,7 +614,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setSingleLoading(true);
     fetchSinglePost(postId)
       .then((found) => {
-        if (active) setSinglePost(found);
+        if (active) {
+          setSinglePost(found);
+          if (!found) {
+            removeNotificationsForPost(postId);
+          }
+        }
       })
       .catch(() => {
         if (active) setSinglePost(null);
@@ -475,7 +630,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     return () => {
       active = false;
     };
-  }, [postId]);
+  }, [postId, removeNotificationsForPost]);
 
   async function handleLoadMore() {
     if (!lastDoc || loadingMore || activeTab !== 'home') return;
@@ -564,26 +719,148 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   function openNotificationsTab() {
     setActiveTab('notifications');
     setPermissionState(getBrowserNotificationPermission());
+    void getCurrentPushStatus().then(setPushStatus);
+    void pruneDeletedNotifications();
     if (postId) navigate('/');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   async function handleToggleNotificationsMaster(nextEnabled: boolean) {
-    if (nextEnabled) {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      if (nextEnabled) {
+        const perm = await requestBrowserNotificationPermission();
+        setPermissionState(perm);
+
+        const nextPrefs = { ...notifPrefsRef.current, enabled: perm !== 'denied' };
+        setNotifPrefs(nextPrefs);
+        saveNotificationPreferences(nextPrefs);
+
+        if (perm === 'denied') {
+          setPushMessage(
+            'Notifications are blocked in browser settings. Allow notifications in Chrome site permissions and try again.'
+          );
+          return;
+        }
+
+        if (perm === 'granted') {
+          const res = await subscribeBrowserToWebPush({
+            prefs: nextPrefs,
+            authorKeyHash: authorKeyHashRef.current,
+          });
+          setPushStatus(await getCurrentPushStatus());
+          if (!res.ok && res.error) {
+            setPushMessage(res.error);
+          }
+        }
+      } else {
+        const nextPrefs = { ...notifPrefsRef.current, enabled: false };
+        setNotifPrefs(nextPrefs);
+        saveNotificationPreferences(nextPrefs);
+        await unsubscribeBrowserFromWebPush();
+        setPushStatus(await getCurrentPushStatus());
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleRequestNotificationPermission() {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
       const perm = await requestBrowserNotificationPermission();
       setPermissionState(perm);
+      if (perm === 'granted') {
+        const nextPrefs = { ...notifPrefsRef.current, enabled: true };
+        setNotifPrefs(nextPrefs);
+        saveNotificationPreferences(nextPrefs);
+        const res = await subscribeBrowserToWebPush({
+          prefs: nextPrefs,
+          authorKeyHash: authorKeyHashRef.current,
+        });
+        setPushStatus(await getCurrentPushStatus());
+        if (!res.ok && res.error) {
+          setPushMessage(res.error);
+        }
+      } else if (perm === 'denied') {
+        setPushMessage(
+          'Browser permission was denied. Enable Notifications for this site in your browser settings.'
+        );
+      }
+    } finally {
+      setPushBusy(false);
     }
-    setNotifPrefs((prev) => {
-      const next = { ...prev, enabled: nextEnabled };
-      saveNotificationPreferences(next);
-      return next;
+  }
+
+  async function handleSendTestNotification(): Promise<{ ok: boolean; message: string }> {
+    const perm = await requestBrowserNotificationPermission();
+    setPermissionState(perm);
+    if (perm !== 'granted') {
+      return {
+        ok: false,
+        message: 'Permission not granted yet. Allow notifications in your browser settings.',
+      };
+    }
+
+    let currentPush = await getCurrentPushStatus();
+    if (!currentPush.subscribed && currentPush.serverConfigured) {
+      const subRes = await subscribeBrowserToWebPush({
+        prefs: notifPrefsRef.current,
+        authorKeyHash: authorKeyHashRef.current,
+      });
+      currentPush = await getCurrentPushStatus();
+      setPushStatus(currentPush);
+      if (!subRes.ok && subRes.error) {
+        setPushMessage(subRes.error);
+      }
+    }
+
+    if (currentPush.subscribed) {
+      const serverTest = await sendServerTestWebPush();
+      if (serverTest.ok) {
+        return {
+          ok: true,
+          message: 'Server Web Push dispatched! Check your browser or phone notification tray.',
+        };
+      }
+      const fallbackShown = await showBrowserNotification({
+        title: siteConfig.siteName,
+        body: 'Local browser notification works, though server push reported: ' + (serverTest.error || 'error'),
+        url: '/',
+        tag: `test_${Date.now()}`,
+      });
+      return {
+        ok: fallbackShown,
+        message: serverTest.error || 'Server push test failed.',
+      };
+    }
+
+    const shown = await showBrowserNotification({
+      title: siteConfig.siteName,
+      body: 'Open-tab browser notifications work! Configure VAPID + Supabase for closed-browser Web Push.',
+      url: '/',
+      tag: `test_${Date.now()}`,
     });
+    return {
+      ok: shown,
+      message: shown
+        ? 'Local test notification shown! (Add server VAPID keys + Supabase SQL table for closed-browser Web Push.)'
+        : 'Could not display test notification in this browser.',
+    };
   }
 
   function handleUpdateNotifPrefs(patch: Partial<NotificationPreferences>) {
     setNotifPrefs((prev) => {
       const next = { ...prev, ...patch };
       saveNotificationPreferences(next);
+      void syncWebPushPreferences({
+        prefs: next,
+        authorKeyHash: authorKeyHashRef.current,
+      });
       return next;
     });
   }
@@ -610,15 +887,22 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   }
 
   async function handleWelcomeContinue(enableNotifications: boolean) {
+    const nextPrefs = { ...notifPrefsRef.current, enabled: enableNotifications };
+    setNotifPrefs(nextPrefs);
+    saveNotificationPreferences(nextPrefs);
+
     if (enableNotifications) {
       const perm = await requestBrowserNotificationPermission();
       setPermissionState(perm);
+      if (perm === 'granted') {
+        await subscribeBrowserToWebPush({
+          prefs: nextPrefs,
+          authorKeyHash: authorKeyHashRef.current,
+        });
+        setPushStatus(await getCurrentPushStatus());
+      }
     }
-    setNotifPrefs((prev) => {
-      const next = { ...prev, enabled: enableNotifications };
-      saveNotificationPreferences(next);
-      return next;
-    });
+
     markWelcomeSeen();
     setShowWelcome(false);
   }
@@ -639,6 +923,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setPosts((prev) => prev.filter((p) => p.id !== deletedId));
     setMyPosts((prev) => prev.filter((p) => p.id !== deletedId));
     setActivePostsCount((c) => Math.max(0, c - 1));
+    removeNotificationsForPost(deletedId);
     if (singlePost?.id === deletedId) {
       navigate('/');
     }
@@ -1014,9 +1299,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <NotificationsPanel
                   prefs={notifPrefs}
                   permissionState={permissionState}
+                  pushStatus={pushStatus}
+                  pushBusy={pushBusy}
+                  pushMessage={pushMessage}
                   notifications={notifications}
                   onToggleMaster={handleToggleNotificationsMaster}
                   onUpdatePrefs={handleUpdateNotifPrefs}
+                  onRequestPermission={handleRequestNotificationPermission}
+                  onSendTestNotification={handleSendTestNotification}
                   onMarkRead={handleMarkNotificationRead}
                   onMarkAllRead={handleMarkAllNotificationsRead}
                   onClearAll={handleClearNotifications}

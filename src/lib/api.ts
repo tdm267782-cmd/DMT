@@ -21,6 +21,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { getAuthorKeyHash, getOrCreateAuthorSecret } from './identity';
+import { recordNewOwnPostBaseline, removeOwnPostBaseline } from './notifications';
 import type {
   AdminReportItem,
   CommentItem,
@@ -415,6 +416,8 @@ export async function createPost(params: {
       expiresAt: expiresDate ? Timestamp.fromDate(expiresDate) : null,
     });
 
+    recordNewOwnPostBaseline(postRef.id);
+
     return {
       id: postRef.id,
       postType,
@@ -513,9 +516,43 @@ export async function deleteOwnPost(post: Post): Promise<void> {
     });
     batch.delete(postRef);
     await batch.commit();
+    removeOwnPostBaseline(post.id);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `posts/${post.id}`);
   }
+}
+
+export async function findUnavailablePostIds(postIds: string[]): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(postIds.filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id))));
+  const unavailable = new Set<string>();
+  if (uniqueIds.length === 0) return unavailable;
+
+  const nowMs = Date.now();
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      try {
+        const snap = await getDoc(doc(db, 'posts', id));
+        if (!snap.exists()) {
+          unavailable.add(id);
+          return;
+        }
+        const post = mapPostData(snap.id, snap.data());
+        if (!isPostVisibleInFeed(post, nowMs)) {
+          unavailable.add(id);
+        }
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (code.includes('permission-denied') || code.includes('not-found')) {
+          unavailable.add(id);
+        }
+      }
+    })
+  );
+
+  return unavailable;
 }
 
 // ---------------------------------------------------------------------------
