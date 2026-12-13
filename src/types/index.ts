@@ -1,5 +1,5 @@
 export type FeedSort = 'relevant' | 'newest' | 'popular' | 'most_liked' | 'most_commented';
-export type FeedTab = 'home' | 'write' | 'community';
+export type FeedTab = 'home' | 'write' | 'community' | 'notifications';
 export type ReactionType = 'like' | 'dislike';
 export type PostType = 'text' | 'photo' | 'text_photo';
 export type ReportReason =
@@ -88,3 +88,24 @@ export interface PendingImage {
   originalBytes: number;
   compressedBytes: number;
 }
+
+export type NotificationType = 'new_post' | 'comment' | 'like' | 'milestone';
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  newPosts: boolean;
+  commentsOnMyPosts: boolean;
+  likesOnMyPosts: boolean;
+  milestones: boolean;
+}
+
+export interface AppNotification {
+  id: string;
+  type: NotificationType;
+  title: string;
+  body: string;
+  postId: string;
+  createdAt: number;
+  read: boolean;
+}
+

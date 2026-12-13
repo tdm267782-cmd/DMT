@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
+import {
+  collection,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  Timestamp,
+  where,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from 'firebase/firestore';
 import {
   ArrowLeft,
+  Bell,
   Flame,
   Heart,
   Home,
@@ -18,7 +29,15 @@ import {
   TrendingUp,
   Users,
 } from 'lucide-react';
-import type { FeedSort, FeedTab, ModerationSettings, Post, SiteConfig } from '../types';
+import type {
+  AppNotification,
+  FeedSort,
+  FeedTab,
+  ModerationSettings,
+  NotificationPreferences,
+  Post,
+  SiteConfig,
+} from '../types';
 import {
   DEFAULT_SITE_CONFIG,
   ensureVoterId,
@@ -31,13 +50,29 @@ import {
   heartbeatVisitorPresence,
 } from '../lib/api';
 import { getAuthorKeyHash, getOrCreateVisitorId } from '../lib/identity';
+import {
+  getBrowserNotificationPermission,
+  hasSeenWelcome,
+  loadNotificationHistory,
+  loadNotificationPreferences,
+  markWelcomeSeen,
+  registerNotificationServiceWorker,
+  requestBrowserNotificationPermission,
+  saveNotificationHistory,
+  saveNotificationPreferences,
+  showBrowserNotification,
+} from '../lib/notifications';
 import { isSupabaseClientConfigured } from '../lib/supabaseClient';
-import { testFirestoreConnection } from '../lib/firebase';
+import { db, testFirestoreConnection } from '../lib/firebase';
 import { BrandLogo } from './BrandLogo';
 import { PostComposer } from './PostComposer';
 import { PostCard } from './PostCard';
 import { CommunityPanels } from './CommunityPanels';
+import { NotificationsPanel } from './NotificationsPanel';
+import { WelcomeModal } from './WelcomeModal';
 import { ReportModal } from './ReportModal';
+
+const NOTIF_EPOCH_FLOOR = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z'));
 
 interface UnifiedFeedAppProps {
   theme: 'dark' | 'light';
@@ -89,7 +124,58 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
   const [configLoaded, setConfigLoaded] = useState(false);
 
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
+    loadNotificationPreferences()
+  );
+  const [notifications, setNotifications] = useState<AppNotification[]>(() =>
+    loadNotificationHistory()
+  );
+  const [permissionState, setPermissionState] = useState<NotificationPermission | 'unsupported'>(
+    () => getBrowserNotificationPermission()
+  );
+  const [showWelcome, setShowWelcome] = useState<boolean>(() => !hasSeenWelcome());
+
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const notifPrefsRef = useRef(notifPrefs);
+  const authorKeyHashRef = useRef(authorKeyHash);
+
+  useEffect(() => {
+    notifPrefsRef.current = notifPrefs;
+  }, [notifPrefs]);
+
+  useEffect(() => {
+    authorKeyHashRef.current = authorKeyHash;
+  }, [authorKeyHash]);
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const pushNotification = useCallback((item: Omit<AppNotification, 'createdAt' | 'read'>) => {
+    setNotifications((prev) => {
+      if (prev.some((n) => n.id === item.id)) {
+        return prev;
+      }
+      const nextItem: AppNotification = {
+        ...item,
+        createdAt: Date.now(),
+        read: false,
+      };
+      const updated = [nextItem, ...prev].slice(0, 60);
+      saveNotificationHistory(updated);
+      return updated;
+    });
+
+    if (notifPrefsRef.current.enabled) {
+      void showBrowserNotification({
+        title: item.title,
+        body: item.body,
+        url: `/post/${item.postId}`,
+        tag: item.id,
+      });
+    }
+  }, []);
 
   const refreshStats = useCallback(async () => {
     const stats = await fetchCommunityStats();
@@ -135,11 +221,176 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
+    if (notifPrefsRef.current.enabled || getBrowserNotificationPermission() === 'granted') {
+      void registerNotificationServiceWorker();
+    }
+
     return () => {
       window.clearInterval(heartbeatTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [refreshStats]);
+
+  // Real-time listener for newly uploaded posts
+  useEffect(() => {
+    if (!configLoaded || siteConfig.maintenanceMode) return;
+
+    let initialized = false;
+    const seenPostIds = new Set<string>();
+
+    const recentQ = query(
+      collection(db, 'posts'),
+      where('createdAt', '>=', NOTIF_EPOCH_FLOOR),
+      orderBy('createdAt', 'desc'),
+      limit(15)
+    );
+
+    const unsubscribe = onSnapshot(
+      recentQ,
+      (snap) => {
+        if (!initialized) {
+          for (const docSnap of snap.docs) {
+            seenPostIds.add(docSnap.id);
+          }
+          initialized = true;
+          return;
+        }
+
+        const prefs = notifPrefsRef.current;
+        for (const change of snap.docChanges()) {
+          if (change.type !== 'added') continue;
+          const docId = change.doc.id;
+          if (seenPostIds.has(docId)) continue;
+          seenPostIds.add(docId);
+
+          if (!prefs.enabled || !prefs.newPosts) continue;
+          const d = change.doc.data();
+          if (d.status === 'removed') continue;
+          if (
+            authorKeyHashRef.current &&
+            typeof d.authorKeyHash === 'string' &&
+            d.authorKeyHash === authorKeyHashRef.current
+          ) {
+            continue;
+          }
+
+          const alias = String(d.authorAlias || 'Anonymous');
+          const rawText = String(d.content || '').trim();
+          const hasImages = Array.isArray(d.images) && d.images.length > 0;
+          const snippet = rawText
+            ? rawText.slice(0, 110) + (rawText.length > 110 ? '...' : '')
+            : hasImages
+              ? 'Shared a new photo post.'
+              : 'Published a new post.';
+
+          pushNotification({
+            id: `new_post_${docId}`,
+            type: 'new_post',
+            title: `New post by ${alias}`,
+            body: snippet,
+            postId: docId,
+          });
+        }
+      },
+      () => {
+        // Keep feed working smoothly if background listener fails
+      }
+    );
+
+    return () => unsubscribe();
+  }, [configLoaded, siteConfig.maintenanceMode, pushNotification]);
+
+  // Real-time listener for likes & comments on the user's own posts
+  useEffect(() => {
+    if (!configLoaded || siteConfig.maintenanceMode || !authorKeyHash) return;
+
+    let initialized = false;
+    const ownStats = new Map<string, { likes: number; comments: number }>();
+
+    const ownQ = query(
+      collection(db, 'posts'),
+      where('authorKeyHash', '==', authorKeyHash),
+      limit(25)
+    );
+
+    const unsubscribe = onSnapshot(
+      ownQ,
+      (snap) => {
+        if (!initialized) {
+          for (const docSnap of snap.docs) {
+            const d = docSnap.data();
+            ownStats.set(docSnap.id, {
+              likes: Number(d.likesCount || 0),
+              comments: Number(d.commentsCount || 0),
+            });
+          }
+          initialized = true;
+          return;
+        }
+
+        const prefs = notifPrefsRef.current;
+        for (const change of snap.docChanges()) {
+          const docId = change.doc.id;
+          const d = change.doc.data();
+          const nextLikes = Number(d.likesCount || 0);
+          const nextComments = Number(d.commentsCount || 0);
+          const prev = ownStats.get(docId);
+
+          if (!prev) {
+            ownStats.set(docId, { likes: nextLikes, comments: nextComments });
+            continue;
+          }
+
+          const rawText = String(d.content || '').trim();
+          const postSnippet = rawText
+            ? `"${rawText.slice(0, 75)}${rawText.length > 75 ? '...' : ''}"`
+            : 'your photo post';
+
+          if (nextComments > prev.comments && prefs.enabled && prefs.commentsOnMyPosts) {
+            pushNotification({
+              id: `comment_${docId}_${nextComments}`,
+              type: 'comment',
+              title: 'New comment on your post',
+              body: `Someone commented on ${postSnippet}.`,
+              postId: docId,
+            });
+          }
+
+          if (nextLikes > prev.likes && prefs.enabled && prefs.likesOnMyPosts) {
+            pushNotification({
+              id: `like_${docId}_${nextLikes}`,
+              type: 'like',
+              title: 'Your post got a like',
+              body: `Someone liked ${postSnippet}.`,
+              postId: docId,
+            });
+          }
+
+          if (
+            nextLikes >= 5 &&
+            prev.likes < 5 &&
+            prefs.enabled &&
+            prefs.milestones
+          ) {
+            pushNotification({
+              id: `milestone_${docId}_5`,
+              type: 'milestone',
+              title: 'Post milestone reached',
+              body: `${postSnippet} just reached 5 likes!`,
+              postId: docId,
+            });
+          }
+
+          ownStats.set(docId, { likes: nextLikes, comments: nextComments });
+        }
+      },
+      () => {
+        // Silent background fallback
+      }
+    );
+
+    return () => unsubscribe();
+  }, [configLoaded, siteConfig.maintenanceMode, authorKeyHash, pushNotification]);
 
   useEffect(() => {
     if (siteConfig.siteName) {
@@ -310,6 +561,68 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  function openNotificationsTab() {
+    setActiveTab('notifications');
+    setPermissionState(getBrowserNotificationPermission());
+    if (postId) navigate('/');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  async function handleToggleNotificationsMaster(nextEnabled: boolean) {
+    if (nextEnabled) {
+      const perm = await requestBrowserNotificationPermission();
+      setPermissionState(perm);
+    }
+    setNotifPrefs((prev) => {
+      const next = { ...prev, enabled: nextEnabled };
+      saveNotificationPreferences(next);
+      return next;
+    });
+  }
+
+  function handleUpdateNotifPrefs(patch: Partial<NotificationPreferences>) {
+    setNotifPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveNotificationPreferences(next);
+      return next;
+    });
+  }
+
+  function handleMarkNotificationRead(id: string) {
+    setNotifications((prev) => {
+      const updated = prev.map((n) => (n.id === id ? { ...n, read: true } : n));
+      saveNotificationHistory(updated);
+      return updated;
+    });
+  }
+
+  function handleMarkAllNotificationsRead() {
+    setNotifications((prev) => {
+      const updated = prev.map((n) => ({ ...n, read: true }));
+      saveNotificationHistory(updated);
+      return updated;
+    });
+  }
+
+  function handleClearNotifications() {
+    setNotifications([]);
+    saveNotificationHistory([]);
+  }
+
+  async function handleWelcomeContinue(enableNotifications: boolean) {
+    if (enableNotifications) {
+      const perm = await requestBrowserNotificationPermission();
+      setPermissionState(perm);
+    }
+    setNotifPrefs((prev) => {
+      const next = { ...prev, enabled: enableNotifications };
+      saveNotificationPreferences(next);
+      return next;
+    });
+    markWelcomeSeen();
+    setShowWelcome(false);
+  }
+
   function handleTopicSelection(topic: string | null) {
     setSelectedTopic(topic);
     if (activeTab !== 'home') setActiveTab('home');
@@ -396,14 +709,34 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             {siteConfig.siteName}
           </span>
         </Link>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label="Toggle color theme"
-          className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]"
-        >
-          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={openNotificationsTab}
+            aria-label="Notifications"
+            className={`relative min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors ${
+              !postId && activeTab === 'notifications'
+                ? 'bg-[#B91C1C] text-white'
+                : 'text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]'
+            }`}
+          >
+            <Bell className="w-4 h-4" />
+            {unreadNotifCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold font-mono-tabular flex items-center justify-center leading-none">
+                {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label="Toggle color theme"
+            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]"
+          >
+            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
 
       {/* Main Responsive 3-Column Unified Container */}
@@ -485,7 +818,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             </nav>
           </div>
 
-          <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06]">
+          <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06] space-y-1">
             <button
               type="button"
               onClick={onToggleTheme}
@@ -493,6 +826,32 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             >
               <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={openNotificationsTab}
+              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-medium transition-colors ${
+                !postId && activeTab === 'notifications'
+                  ? 'bg-[#B91C1C] text-white'
+                  : 'text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Bell className="w-4 h-4 shrink-0" />
+                <span>Notifications</span>
+              </span>
+              {unreadNotifCount > 0 && (
+                <span
+                  className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold font-mono-tabular inline-flex items-center justify-center ${
+                    !postId && activeTab === 'notifications'
+                      ? 'bg-white text-[#B91C1C]'
+                      : 'bg-[#B91C1C] text-white'
+                  }`}
+                >
+                  {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                </span>
+              )}
             </button>
           </div>
         </aside>
@@ -651,6 +1010,17 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                     )}
                   </section>
                 </div>
+              ) : activeTab === 'notifications' ? (
+                <NotificationsPanel
+                  prefs={notifPrefs}
+                  permissionState={permissionState}
+                  notifications={notifications}
+                  onToggleMaster={handleToggleNotificationsMaster}
+                  onUpdatePrefs={handleUpdateNotifPrefs}
+                  onMarkRead={handleMarkNotificationRead}
+                  onMarkAllRead={handleMarkAllNotificationsRead}
+                  onClearAll={handleClearNotifications}
+                />
               ) : activeTab === 'community' ? (
                 <div className="space-y-4">
                   <CommunityPanels
@@ -827,6 +1197,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
       {/* Report Modal */}
       <ReportModal target={reportTarget} onClose={() => setReportTarget(null)} />
+
+      {/* First-Time Visitor Welcome Modal */}
+      {showWelcome && (
+        <WelcomeModal
+          siteName={siteConfig.siteName}
+          logoUrl={siteConfig.logoUrl}
+          onContinue={handleWelcomeContinue}
+        />
+      )}
     </div>
   );
 }
