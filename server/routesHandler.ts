@@ -1224,6 +1224,7 @@ export async function handleApiRequest(
           controlsRes,
           logsRes,
           visitorSessionsRes,
+          firestoreVisitors,
           schemaProbe,
         ] = await Promise.all([
           listFirestorePostsRest(),
@@ -1234,7 +1235,8 @@ export async function handleApiRequest(
           getPushDiagnostics(),
           getSiteControls(),
           listAdminActivityLogs(25),
-          listVisitorSessions(200),
+          listVisitorSessions(250),
+          listFirestoreVisitorsRest(),
           probeAdminSupabaseSchema(),
         ]);
 
@@ -1260,7 +1262,7 @@ export async function handleApiRequest(
         const totalLikes = mergedPosts.reduce((s, p) => s + p.likesCount, 0);
         const totalDislikes = mergedPosts.reduce((s, p) => s + p.dislikesCount, 0);
 
-        const recentComments = await listAllRecentCommentsRest(postsRaw, 35);
+        const recentComments = await listAllRecentCommentsRest(postsRaw, 60);
         const visibleComments = recentComments.filter((c) => {
           const cm = commentModMap.get(c.id);
           return !c.isRemoved && !cm?.is_deleted;
@@ -1285,9 +1287,25 @@ export async function handleApiRequest(
           .sort((a, b) => b.likesCount * 2 + b.commentsCount * 3 - (a.likesCount * 2 + a.commentsCount * 3))
           .slice(0, 5);
 
-        const activeVisitorsNow = visitorSessionsRes.visitors.filter(
-          (v) => Date.now() - new Date(v.last_seen).getTime() <= 3 * 60 * 1000
-        ).length;
+        const visitorLastSeenById = new Map<string, number>();
+        for (const fv of firestoreVisitors) {
+          if (!fv.visitorId) continue;
+          const ms = fv.lastSeen ? new Date(fv.lastSeen).getTime() : 0;
+          visitorLastSeenById.set(fv.visitorId, ms);
+        }
+        for (const sv of visitorSessionsRes.visitors) {
+          if (!sv.visitor_id) continue;
+          const ms = sv.last_seen ? new Date(sv.last_seen).getTime() : 0;
+          const prev = visitorLastSeenById.get(sv.visitor_id) || 0;
+          visitorLastSeenById.set(sv.visitor_id, Math.max(prev, ms));
+        }
+
+        let activeVisitorsNow = 0;
+        for (const lastSeenMs of visitorLastSeenById.values()) {
+          if (nowMs - lastSeenMs <= 3 * 60 * 1000) {
+            activeVisitorsNow += 1;
+          }
+        }
 
         sendJson(res, 200, {
           ok: true,
@@ -1308,7 +1326,7 @@ export async function handleApiRequest(
             activeSubscribers: pushDiag.activeSubscribers,
             activeBans,
             activeVisitorsNow,
-            totalTrackedVisitors: visitorSessionsRes.visitors.length,
+            totalTrackedVisitors: visitorLastSeenById.size,
           },
           siteStatus: {
             maintenanceMode: controlsRes.controls.maintenanceMode,

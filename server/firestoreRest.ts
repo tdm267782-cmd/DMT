@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export interface FirebaseWebConfig {
   projectId: string;
@@ -17,8 +18,11 @@ let cachedCfg: FirebaseWebConfig | null = null;
 
 export function getFirebaseWebConfig(): FirebaseWebConfig {
   if (cachedCfg) return cachedCfg;
-  const candidates = [
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates: Array<string | URL> = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(currentDir, '../firebase-applet-config.json'),
+    path.resolve(currentDir, './firebase-applet-config.json'),
     new URL('../firebase-applet-config.json', import.meta.url),
   ];
   for (const target of candidates) {
@@ -219,42 +223,86 @@ export async function fetchSingleFirestorePostRest(
   return null;
 }
 
-async function listFirestoreCollectionRest(
-  collectionPath: string,
-  pageSize = 300,
-  orderByField?: string
-): Promise<FirestoreRestDoc[]> {
+const FIRESTORE_EPOCH_FLOOR_ISO = '2020-01-01T00:00:00.000Z';
+
+async function runFirestoreCollectionQuery(params: {
+  collectionId: string;
+  parentDocPath?: string;
+  filterField: string;
+  direction: 'ASCENDING' | 'DESCENDING';
+  pageSize?: number;
+  maxDocs?: number;
+}): Promise<FirestoreRestDoc[]> {
   const base = getFirestoreBaseUrl();
   const cfg = getFirebaseWebConfig();
   if (!base || !cfg.apiKey) return [];
 
-  const docs: FirestoreRestDoc[] = [];
-  let pageToken = '';
+  const pageSize = Math.min(1000, Math.max(1, params.pageSize || 500));
+  const maxDocs = Math.max(pageSize, params.maxDocs || 2000);
+  const parentSuffix = params.parentDocPath ? `/${params.parentDocPath}` : '';
+  const queryUrl = `${base}${parentSuffix}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
 
-  for (let page = 0; page < 4; page++) {
-    const params = new URLSearchParams({
-      key: cfg.apiKey,
-      pageSize: String(pageSize),
-    });
-    if (orderByField) {
-      params.set('orderBy', orderByField);
-    }
-    if (pageToken) {
-      params.set('pageToken', pageToken);
-    }
-    try {
-      const res = await fetch(`${base}/${collectionPath}?${params.toString()}`);
-      if (!res.ok) break;
-      const json = (await res.json()) as {
-        documents?: FirestoreRestDoc[];
-        nextPageToken?: string;
+  const seenNames = new Set<string>();
+  const docs: FirestoreRestDoc[] = [];
+  let cursorTimestamp: string | null = null;
+
+  for (let page = 0; page < 6; page++) {
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId: params.collectionId }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: params.filterField },
+          op: 'GREATER_THAN_OR_EQUAL',
+          value: { timestampValue: FIRESTORE_EPOCH_FLOOR_ISO },
+        },
+      },
+      orderBy: [{ field: { fieldPath: params.filterField }, direction: params.direction }],
+      limit: pageSize,
+    };
+
+    if (cursorTimestamp) {
+      structuredQuery.startAt = {
+        values: [{ timestampValue: cursorTimestamp }],
+        before: false,
       };
-      if (Array.isArray(json.documents)) {
-        docs.push(...json.documents);
+    }
+
+    try {
+      const res = await fetch(queryUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ structuredQuery }),
+      });
+      if (!res.ok) {
+        console.warn(`[firestoreRest] :runQuery failed for ${params.collectionId}: HTTP ${res.status}`);
+        break;
       }
-      if (!json.nextPageToken || docs.length >= 600) break;
-      pageToken = json.nextPageToken;
-    } catch {
+      const rows = (await res.json()) as Array<{ document?: FirestoreRestDoc }>;
+      if (!Array.isArray(rows)) break;
+
+      const batchDocs: FirestoreRestDoc[] = [];
+      for (const row of rows) {
+        if (!row?.document) continue;
+        batchDocs.push(row.document);
+        const docName = row.document.name || '';
+        if (!docName || !seenNames.has(docName)) {
+          if (docName) seenNames.add(docName);
+          docs.push(row.document);
+        }
+      }
+
+      if (batchDocs.length < pageSize || docs.length >= maxDocs) break;
+
+      const lastDoc = batchDocs[batchDocs.length - 1];
+      const nextCursor =
+        lastDoc?.fields?.[params.filterField]?.timestampValue || lastDoc?.createTime || null;
+      if (!nextCursor || nextCursor === cursorTimestamp) break;
+      cursorTimestamp = nextCursor;
+    } catch (err) {
+      console.warn(
+        `[firestoreRest] :runQuery error for ${params.collectionId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
       break;
     }
   }
@@ -263,16 +311,25 @@ async function listFirestoreCollectionRest(
 }
 
 export async function listFirestorePostsRest(): Promise<FirestorePostRecord[]> {
-  const docs = await listFirestoreCollectionRest('posts', 300, 'createdAt desc');
+  const docs = await runFirestoreCollectionQuery({
+    collectionId: 'posts',
+    filterField: 'createdAt',
+    direction: 'DESCENDING',
+    pageSize: 500,
+    maxDocs: 2000,
+  });
   return docs.map(mapRestPost);
 }
 
 export async function listPostCommentsRest(postId: string): Promise<FirestoreCommentRecord[]> {
-  const docs = await listFirestoreCollectionRest(
-    `posts/${encodeURIComponent(postId)}/comments`,
-    150,
-    'createdAt asc'
-  );
+  const docs = await runFirestoreCollectionQuery({
+    collectionId: 'comments',
+    parentDocPath: `posts/${encodeURIComponent(postId)}`,
+    filterField: 'createdAt',
+    direction: 'ASCENDING',
+    pageSize: 300,
+    maxDocs: 600,
+  });
   return docs.map((doc) => {
     const f = doc.fields || {};
     return {
@@ -309,7 +366,13 @@ export async function listAllRecentCommentsRest(
 }
 
 export async function listFirestoreVisitorsRest(): Promise<FirestoreVisitorRecord[]> {
-  const docs = await listFirestoreCollectionRest('visitors', 300, 'lastSeen desc');
+  const docs = await runFirestoreCollectionQuery({
+    collectionId: 'visitors',
+    filterField: 'lastSeen',
+    direction: 'DESCENDING',
+    pageSize: 500,
+    maxDocs: 2000,
+  });
   return docs.map((doc) => {
     const f = doc.fields || {};
     return {
