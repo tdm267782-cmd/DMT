@@ -25,6 +25,7 @@ interface NotificationsPanelProps {
   pushStatus: WebPushStatus;
   pushBusy: boolean;
   pushMessage: string | null;
+  notificationsDisabledByAdmin?: boolean;
   notifications: AppNotification[];
   onToggleMaster: (nextEnabled: boolean) => void;
   onUpdatePrefs: (patch: Partial<NotificationPreferences>) => void;
@@ -85,6 +86,7 @@ export function NotificationsPanel({
   pushStatus,
   pushBusy,
   pushMessage,
+  notificationsDisabledByAdmin = false,
   notifications,
   onToggleMaster,
   onUpdatePrefs,
@@ -98,19 +100,21 @@ export function NotificationsPanel({
   const unreadCount = notifications.filter((n) => !n.read).length;
   const iosNeedsHomeScreen = isIosNonStandalone();
 
-  const permissionNotice = iosNeedsHomeScreen
-    ? 'On iPhone/iPad Safari, tap Share → Add to Home Screen and open the app from your Home Screen to enable background Web Push notifications.'
-    : permissionState === 'unsupported'
-      ? 'Browser push alerts are unavailable in this browser; in-app notifications still appear below.'
-      : permissionState === 'denied'
-        ? 'Browser notifications are blocked. On Chrome/Android, tap the lock or settings icon in your address bar → Permissions → Notifications → Allow, then tap Check Permission Again.'
-        : prefs.enabled && permissionState === 'granted'
-          ? pushStatus.subscribed
-            ? 'Push notifications are active — you will receive alerts for new posts and activity on your posts, even when this website is closed.'
-            : 'Notifications are enabled — you will receive alerts for new posts and activity on your posts.'
-          : prefs.enabled && permissionState === 'default'
-            ? 'Tap "Allow Browser / Phone Permission" to receive Chrome and phone push alerts.'
-            : 'Click Enable Notifications to receive real-time alerts for new posts, comments, and likes.';
+  const permissionNotice = notificationsDisabledByAdmin
+    ? 'Push notifications are temporarily paused by the website administrator. Your saved preferences remain preserved.'
+    : iosNeedsHomeScreen
+      ? 'On iPhone/iPad Safari, tap Share → Add to Home Screen and open the app from your Home Screen to enable background Web Push notifications.'
+      : permissionState === 'unsupported'
+        ? 'Browser push alerts are unavailable in this browser; in-app notifications still appear below.'
+        : permissionState === 'denied'
+          ? 'Browser notifications are blocked. On Chrome/Android, tap the lock or settings icon in your address bar → Permissions → Notifications → Allow, then tap Check Permission Again.'
+          : prefs.enabled && permissionState === 'granted'
+            ? pushStatus.subscribed
+              ? 'Push notifications are active — you will receive alerts for new posts and activity on your posts, even when this website is closed.'
+              : 'Notifications are enabled — you will receive alerts for new posts and activity on your posts.'
+            : prefs.enabled && permissionState === 'default'
+              ? 'Tap "Allow Browser / Phone Permission" to receive Chrome and phone push alerts.'
+              : 'Click Enable Notifications to receive real-time alerts for new posts, comments, and likes.';
 
   return (
     <div className="space-y-4">
@@ -121,18 +125,24 @@ export function NotificationsPanel({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-10 h-10 rounded-xl bg-[#B91C1C]/10 dark:bg-[#B91C1C]/20 text-[#B91C1C] dark:text-[#EF4444] flex items-center justify-center shrink-0">
-                {prefs.enabled ? <Bell className="w-5 h-5" /> : <BellOff className="w-5 h-5" />}
+                {prefs.enabled && !notificationsDisabledByAdmin ? (
+                  <Bell className="w-5 h-5" />
+                ) : (
+                  <BellOff className="w-5 h-5" />
+                )}
               </div>
               <div className="min-w-0">
                 <h1 className="text-base font-semibold text-zinc-900 dark:text-[#F5F5F5]">
                   Notification Settings
                 </h1>
                 <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                  {prefs.enabled
-                    ? pushStatus.subscribed
-                      ? 'Web Push Active (Works When Closed)'
-                      : 'Notifications Enabled'
-                    : 'Notifications Disabled'}
+                  {notificationsDisabledByAdmin
+                    ? 'Paused by Administrator'
+                    : prefs.enabled
+                      ? pushStatus.subscribed
+                        ? 'Web Push Active (Works When Closed)'
+                        : 'Notifications Enabled'
+                      : 'Notifications Disabled'}
                 </p>
               </div>
             </div>
@@ -149,7 +159,7 @@ export function NotificationsPanel({
 
               <button
                 type="button"
-                disabled={pushBusy}
+                disabled={pushBusy || notificationsDisabledByAdmin}
                 onClick={() => onToggleMaster(!prefs.enabled)}
                 className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50 ${
                   prefs.enabled

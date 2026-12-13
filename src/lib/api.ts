@@ -17,27 +17,51 @@ import {
   writeBatch,
   type DocumentData,
   type QueryDocumentSnapshot,
-  type WriteBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { getAuthorKeyHash, getOrCreateAuthorSecret } from './identity';
+import {
+  getAuthorKeyHash,
+  getOrCreateAuthorSecret,
+  getOrCreateVisitorId,
+} from './identity';
 import { recordNewOwnPostBaseline, removeOwnPostBaseline } from './notifications';
 import type {
-  AdminReportItem,
   CommentItem,
   FeedSort,
+  ModerationOverlays,
   ModerationSettings,
   Post,
   PostType,
   ReactionType,
   ReportReason,
   SiteConfig,
+  VisitorRestrictionState,
 } from '../types';
 
 const EPOCH_FLOOR = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z'));
 
+export const EMPTY_MODERATION_OVERLAYS: ModerationOverlays = {
+  hiddenPostIds: [],
+  deletedPostIds: [],
+  pinnedPostIds: [],
+  featuredPostIds: [],
+  editedPosts: {},
+  hiddenCommentIds: [],
+  deletedCommentIds: [],
+};
+
 export const DEFAULT_MODERATION_SETTINGS: ModerationSettings = {
   postingEnabled: true,
+  enableTextPosts: true,
+  enableImagePosts: true,
+  enableComments: true,
+  enableReplies: true,
+  enableLikes: true,
+  enableDislikes: true,
+  enableNotifications: true,
+  enablePublicFeed: true,
+  enableReporting: true,
+  enableNewVisitorInteractions: true,
   maxPostLength: 2000,
   maxImagesPerPost: 3,
   postRetentionDays: 30,
@@ -48,12 +72,26 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   maintenanceMode: false,
   maintenanceMessage:
     'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
+  maintenanceEta: null,
   siteName: 'DARK MONASTALKS',
   siteSubtitle: 'SINCE 2026',
   logoUrl: '/assets/aistudio/logo.webp',
   communityDescription:
     'An anonymous confession and campus discussion wall. Speak freely without an account.',
+  announcementEnabled: false,
   announcementBanner: '',
+  announcementStartAt: null,
+  announcementEndAt: null,
+  enableTextPosts: true,
+  enableImagePosts: true,
+  enableComments: true,
+  enableReplies: true,
+  enableLikes: true,
+  enableDislikes: true,
+  enableNotifications: true,
+  enablePublicFeed: true,
+  enableReporting: true,
+  enableNewVisitorInteractions: true,
   postingEnabled: true,
   maxPostLength: 2000,
   maxImagesPerPost: 3,
@@ -201,12 +239,14 @@ export async function validateContentOnServer(params: {
   images?: string[];
   maxLength?: number;
   isEdit?: boolean;
+  isReply?: boolean;
 }): Promise<{ sanitized: string; topics: string[] }> {
+  const visitorId = getOrCreateVisitorId();
   const res = await fetch('/api/content/validate', {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, visitorId }),
   });
   const data = await parseJsonSafely<{
     ok?: boolean;
@@ -586,6 +626,7 @@ export async function togglePostReaction(params: {
   const nextReaction: ReactionType | null =
     params.currentReaction === params.clickedReaction ? null : params.clickedReaction;
 
+  const visitorId = getOrCreateVisitorId();
   const valRes = await fetch('/api/reactions/validate', {
     method: 'POST',
     credentials: 'include',
@@ -593,6 +634,7 @@ export async function togglePostReaction(params: {
     body: JSON.stringify({
       postId: params.postId,
       voterId: params.voterId,
+      visitorId,
       nextType: nextReaction ?? 'none',
     }),
   });
@@ -706,37 +748,51 @@ export async function submitReport(params: {
   postId: string;
   reason: ReportReason;
   details: string;
+  targetSnapshot?: string;
+  targetAuthorAlias?: string;
 }): Promise<void> {
-  const reportRef = doc(collection(db, 'reports'));
-  try {
-    await setDoc(reportRef, {
-      targetType: params.targetType,
-      targetId: params.targetId,
-      postId: params.postId,
-      reason: params.reason,
-      details: params.details.trim().slice(0, 500),
-      status: 'pending',
-      createdAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `reports/${reportRef.id}`);
+  const visitorId = getOrCreateVisitorId();
+  const res = await fetch('/api/reports', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...params, visitorId }),
+  });
+  const data = await parseJsonSafely<{ ok?: boolean; error?: string }>(res);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to submit report right now.');
   }
 }
 
 // ---------------------------------------------------------------------------
 // Community Statistics & Live Visitor Presence
 // ---------------------------------------------------------------------------
-const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
-
 export async function heartbeatVisitorPresence(
   visitorId: string,
   maxSessionSec?: number
-): Promise<void> {
-  if (!visitorId) return;
+): Promise<VisitorRestrictionState> {
+  if (!visitorId) return { restricted: false };
   const safeMaxSec =
     typeof maxSessionSec === 'number' && Number.isFinite(maxSessionSec)
       ? Math.min(86400, Math.max(0, Math.floor(maxSessionSec)))
       : undefined;
+
+  let restriction: VisitorRestrictionState = { restricted: false };
+  try {
+    const authorKeyHash = await getAuthorKeyHash().catch(() => '');
+    const res = await fetch('/api/session/heartbeat', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId, authorKeyHash, maxSessionSec: safeMaxSec }),
+    });
+    const data = await parseJsonSafely<{ restriction?: VisitorRestrictionState }>(res);
+    if (data?.restriction) {
+      restriction = data.restriction;
+    }
+  } catch {
+    // non-blocking
+  }
 
   const ref = doc(db, 'visitors', visitorId);
   try {
@@ -755,7 +811,6 @@ export async function heartbeatVisitorPresence(
         ...(safeMaxSec !== undefined ? { maxSessionSec: safeMaxSec } : {}),
       });
     } catch {
-      // Fallback if Firestore rules haven't been updated yet for maxSessionSec
       try {
         await updateDoc(ref, { lastSeen: serverTimestamp() });
       } catch {
@@ -771,6 +826,8 @@ export async function heartbeatVisitorPresence(
       }
     }
   }
+
+  return restriction;
 }
 
 export async function fetchCommunityStats(): Promise<{
@@ -787,152 +844,10 @@ export async function fetchCommunityStats(): Promise<{
   }
 }
 
-export interface SecretAnalyticsData {
-  activeUsersCount: number;
-  totalUsersCount: number;
-  postsLastHour: number;
-  postsLastWeek: number;
-  postsLastMonth: number;
-  likesLastWeek: number;
-  likesLastMonth: number;
-  maxUserActiveSec: number;
-  avgUserActiveSec: number;
-  peakActiveHour: number | null;
-  peakActiveHourCount: number;
-  hourlyActivity: number[];
-  totalPostsAllTime: number;
-  fetchedAt: Date;
-}
-
-export async function fetchSecretAnalytics(): Promise<SecretAnalyticsData> {
-  const nowMs = Date.now();
-  const activeCutoff = Timestamp.fromDate(new Date(nowMs - ACTIVE_WINDOW_MS));
-  const hourCutoffMs = nowMs - 60 * 60 * 1000;
-  const weekCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
-  const monthCutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
-  const monthCutoff = Timestamp.fromDate(new Date(monthCutoffMs));
-
-  const [
-    activeUsersSnap,
-    totalUsersSnap,
-    totalPostsSnap,
-    monthPostsCountSnap,
-    monthPostsSnap,
-    monthVisitorsSnap,
-  ] = await Promise.all([
-    getCountFromServer(query(collection(db, 'visitors'), where('lastSeen', '>=', activeCutoff))),
-    getCountFromServer(query(collection(db, 'visitors'), where('lastSeen', '>=', EPOCH_FLOOR))),
-    getCountFromServer(query(collection(db, 'posts'), where('createdAt', '>=', EPOCH_FLOOR))),
-    getCountFromServer(query(collection(db, 'posts'), where('createdAt', '>=', monthCutoff))),
-    getDocs(
-      query(
-        collection(db, 'posts'),
-        where('createdAt', '>=', monthCutoff),
-        orderBy('createdAt', 'desc'),
-        limit(1000)
-      )
-    ),
-    getDocs(
-      query(
-        collection(db, 'visitors'),
-        where('lastSeen', '>=', monthCutoff),
-        orderBy('lastSeen', 'desc'),
-        limit(500)
-      )
-    ),
-  ]);
-
-  let postsLastHour = 0;
-  let postsLastWeek = 0;
-  let postsLastMonthScanned = 0;
-  let likesLastWeek = 0;
-  let likesLastMonth = 0;
-  const hourlyActivity = new Array<number>(24).fill(0);
-
-  for (const docSnap of monthPostsSnap.docs) {
-    const d = docSnap.data();
-    if (d.status === 'removed') continue;
-    const createdAt = d.createdAt instanceof Timestamp ? d.createdAt.toDate() : null;
-    if (!createdAt) continue;
-    const ts = createdAt.getTime();
-    const likes = Math.max(0, Number(d.likesCount || 0));
-
-    if (ts >= monthCutoffMs) {
-      postsLastMonthScanned += 1;
-      likesLastMonth += likes;
-      hourlyActivity[createdAt.getHours()] += 1;
-    }
-    if (ts >= weekCutoffMs) {
-      postsLastWeek += 1;
-      likesLastWeek += likes;
-    }
-    if (ts >= hourCutoffMs) {
-      postsLastHour += 1;
-    }
-  }
-
-  const trackedDurations: number[] = [];
-  const fallbackDurations: number[] = [];
-
-  for (const docSnap of monthVisitorsSnap.docs) {
-    const d = docSnap.data();
-    const lastSeen = d.lastSeen instanceof Timestamp ? d.lastSeen.toDate() : null;
-    const firstSeen = d.firstSeen instanceof Timestamp ? d.firstSeen.toDate() : null;
-    if (lastSeen) {
-      hourlyActivity[lastSeen.getHours()] += 1;
-    }
-    if (typeof d.maxSessionSec === 'number' && Number.isFinite(d.maxSessionSec) && d.maxSessionSec >= 0) {
-      trackedDurations.push(Math.min(86400, Math.floor(d.maxSessionSec)));
-    } else if (lastSeen && firstSeen) {
-      const spanSec = Math.floor((lastSeen.getTime() - firstSeen.getTime()) / 1000);
-      if (spanSec > 0 && spanSec <= 4 * 3600) {
-        fallbackDurations.push(spanSec);
-      }
-    }
-  }
-
-  const durations = trackedDurations.length > 0 ? trackedDurations : fallbackDurations;
-  const maxUserActiveSec = durations.length > 0 ? Math.max(...durations) : 0;
-  const avgUserActiveSec =
-    durations.length > 0
-      ? Math.round(durations.reduce((acc, n) => acc + n, 0) / durations.length)
-      : 0;
-
-  let peakActiveHour: number | null = null;
-  let peakActiveHourCount = 0;
-  for (let h = 0; h < 24; h++) {
-    if (hourlyActivity[h] > peakActiveHourCount) {
-      peakActiveHourCount = hourlyActivity[h];
-      peakActiveHour = h;
-    }
-  }
-
-  const activeUsersCount = activeUsersSnap.data().count;
-  const totalUsersCount = Math.max(activeUsersCount, totalUsersSnap.data().count);
-  const postsLastMonth = Math.max(postsLastMonthScanned, monthPostsCountSnap.data().count);
-
-  return {
-    activeUsersCount,
-    totalUsersCount,
-    postsLastHour,
-    postsLastWeek,
-    postsLastMonth,
-    likesLastWeek,
-    likesLastMonth,
-    maxUserActiveSec,
-    avgUserActiveSec,
-    peakActiveHour,
-    peakActiveHourCount,
-    hourlyActivity,
-    totalPostsAllTime: totalPostsSnap.data().count,
-    fetchedAt: new Date(),
-  };
-}
-
 // ---------------------------------------------------------------------------
-// Public Site Configuration & Admin Console Controls (/adminlogin)
+// Public Site Configuration & Centralized Moderation Overlays
 // ---------------------------------------------------------------------------
-function mapSiteConfigData(d: DocumentData | undefined): SiteConfig {
+function mapSiteConfigData(d: Record<string, unknown> | undefined): SiteConfig {
   if (!d) return { ...DEFAULT_SITE_CONFIG };
   return {
     maintenanceMode: Boolean(d.maintenanceMode),
@@ -940,6 +855,7 @@ function mapSiteConfigData(d: DocumentData | undefined): SiteConfig {
       typeof d.maintenanceMessage === 'string' && d.maintenanceMessage.trim()
         ? d.maintenanceMessage.trim()
         : DEFAULT_SITE_CONFIG.maintenanceMessage,
+    maintenanceEta: typeof d.maintenanceEta === 'string' ? d.maintenanceEta : null,
     siteName:
       typeof d.siteName === 'string' && d.siteName.trim()
         ? d.siteName.trim()
@@ -956,8 +872,28 @@ function mapSiteConfigData(d: DocumentData | undefined): SiteConfig {
       typeof d.communityDescription === 'string'
         ? d.communityDescription
         : DEFAULT_SITE_CONFIG.communityDescription,
-    announcementBanner:
-      typeof d.announcementBanner === 'string' ? d.announcementBanner : '',
+    announcementEnabled:
+      d.announcementEnabled === undefined
+        ? typeof d.announcementBanner === 'string' && d.announcementBanner.trim().length > 0
+        : Boolean(d.announcementEnabled),
+    announcementBanner: typeof d.announcementBanner === 'string' ? d.announcementBanner : '',
+    announcementStartAt:
+      typeof d.announcementStartAt === 'string' ? d.announcementStartAt : null,
+    announcementEndAt: typeof d.announcementEndAt === 'string' ? d.announcementEndAt : null,
+    enableTextPosts: d.enableTextPosts === undefined ? true : Boolean(d.enableTextPosts),
+    enableImagePosts: d.enableImagePosts === undefined ? true : Boolean(d.enableImagePosts),
+    enableComments: d.enableComments === undefined ? true : Boolean(d.enableComments),
+    enableReplies: d.enableReplies === undefined ? true : Boolean(d.enableReplies),
+    enableLikes: d.enableLikes === undefined ? true : Boolean(d.enableLikes),
+    enableDislikes: d.enableDislikes === undefined ? true : Boolean(d.enableDislikes),
+    enableNotifications:
+      d.enableNotifications === undefined ? true : Boolean(d.enableNotifications),
+    enablePublicFeed: d.enablePublicFeed === undefined ? true : Boolean(d.enablePublicFeed),
+    enableReporting: d.enableReporting === undefined ? true : Boolean(d.enableReporting),
+    enableNewVisitorInteractions:
+      d.enableNewVisitorInteractions === undefined
+        ? true
+        : Boolean(d.enableNewVisitorInteractions),
     postingEnabled: d.postingEnabled === undefined ? true : Boolean(d.postingEnabled),
     maxPostLength: Number(d.maxPostLength) || DEFAULT_SITE_CONFIG.maxPostLength,
     maxImagesPerPost:
@@ -969,7 +905,49 @@ function mapSiteConfigData(d: DocumentData | undefined): SiteConfig {
       Array.isArray(d.guidelines) && d.guidelines.length > 0
         ? d.guidelines.map(String)
         : DEFAULT_SITE_CONFIG.guidelines,
-    updatedAt: d.updatedAt instanceof Timestamp ? d.updatedAt.toDate() : null,
+    updatedAt:
+      d.updatedAt instanceof Timestamp
+        ? d.updatedAt.toDate()
+        : typeof d.updatedAt === 'string'
+          ? new Date(d.updatedAt)
+          : null,
+  };
+}
+
+export async function fetchPublicRuntimeConfig(): Promise<{
+  config: SiteConfig;
+  moderationOverlays: ModerationOverlays;
+  restriction: VisitorRestrictionState;
+}> {
+  try {
+    const visitorId = getOrCreateVisitorId();
+    const res = await fetch(
+      `/api/public/config?visitorId=${encodeURIComponent(visitorId)}`,
+      { credentials: 'include' }
+    );
+    if (res.ok) {
+      const data = await parseJsonSafely<{
+        ok?: boolean;
+        config?: Record<string, unknown>;
+        moderationOverlays?: ModerationOverlays;
+        restriction?: VisitorRestrictionState;
+      }>(res);
+      if (data?.ok && data.config) {
+        return {
+          config: mapSiteConfigData(data.config),
+          moderationOverlays: data.moderationOverlays || { ...EMPTY_MODERATION_OVERLAYS },
+          restriction: data.restriction || { restricted: false },
+        };
+      }
+    }
+  } catch {
+    // Fall back below if network fails
+  }
+
+  return {
+    config: await fetchSiteConfig(),
+    moderationOverlays: { ...EMPTY_MODERATION_OVERLAYS },
+    restriction: { restricted: false },
   };
 }
 
@@ -983,309 +961,43 @@ export async function fetchSiteConfig(): Promise<SiteConfig> {
   }
 }
 
-export async function fetchAllPostsForAdmin(): Promise<Post[]> {
-  try {
-    const q = query(
-      collection(db, 'posts'),
-      where('createdAt', '>=', EPOCH_FLOOR),
-      orderBy('createdAt', 'desc'),
-      limit(100)
+export function applyModerationOverlaysToPosts(
+  posts: Post[],
+  overlays: ModerationOverlays
+): Post[] {
+  const hiddenSet = new Set(overlays.hiddenPostIds);
+  const deletedSet = new Set(overlays.deletedPostIds);
+  const pinnedSet = new Set(overlays.pinnedPostIds);
+  const featuredSet = new Set(overlays.featuredPostIds);
+
+  return posts
+    .filter((p) => !hiddenSet.has(p.id) && !deletedSet.has(p.id))
+    .map((p) => {
+      const edited = overlays.editedPosts[p.id];
+      return {
+        ...p,
+        isPinned: pinnedSet.has(p.id) || Boolean(p.isPinned),
+        isFeatured: featuredSet.has(p.id),
+        content: edited ? edited.content : p.content,
+        isEdited: edited ? true : p.isEdited,
+        editedAt: edited?.editedAt ? new Date(edited.editedAt) : p.editedAt,
+      };
+    });
+}
+
+export function applyModerationOverlaysToComments(
+  comments: CommentItem[],
+  overlays: ModerationOverlays
+): CommentItem[] {
+  const hiddenSet = new Set(overlays.hiddenCommentIds);
+  const deletedSet = new Set(overlays.deletedCommentIds);
+
+  return comments
+    .filter((c) => !hiddenSet.has(c.id))
+    .map((c) =>
+      deletedSet.has(c.id)
+        ? { ...c, isRemoved: true, content: '[Removed by moderator]' }
+        : c
     );
-    const snap = await getDocs(q);
-    const nowMs = Date.now();
-    return snap.docs
-      .map((s) => mapPostData(s.id, s.data()))
-      .filter((p) => isPostVisibleInFeed(p, nowMs));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'posts');
-  }
 }
 
-async function commitWithAdminProof(
-  mutationSecret: string,
-  mutationHash: string,
-  applyBatch: (batch: WriteBatch) => void
-): Promise<void> {
-  const proofRef = doc(db, 'siteConfig', 'adminProof');
-  const runBatch = async () => {
-    const batch = writeBatch(db);
-    batch.set(proofRef, { secret: mutationSecret, ts: serverTimestamp() });
-    applyBatch(batch);
-    await batch.commit();
-  };
-
-  try {
-    await runBatch();
-  } catch {
-    // On first-ever admin write without server Admin credentials, initialize siteConfig/adminLock
-    try {
-      await setDoc(doc(db, 'siteConfig', 'adminLock'), {
-        tokenHash: mutationHash,
-        ts: serverTimestamp(),
-      });
-    } catch {
-      // Lock already exists with a different hash or write was denied
-    }
-    await runBatch();
-  }
-}
-
-export async function fetchAdminAuthStatus(): Promise<{
-  configured: boolean;
-  mode: 'env' | 'claimed' | 'unclaimed';
-}> {
-  const res = await fetch('/api/admin/auth-status');
-  const data = await parseJsonSafely<{
-    configured?: boolean;
-    mode?: 'env' | 'claimed' | 'unclaimed';
-  }>(res);
-  if (!res.ok || !data) {
-    throw new Error('Unable to check admin status.');
-  }
-  return {
-    configured: Boolean(data.configured),
-    mode: data.mode || 'unclaimed',
-  };
-}
-
-export async function claimAdminCredentialsOnServer(params: {
-  username: string;
-  password: string;
-}): Promise<{ token: string; username: string; mutationSecret: string; mutationHash: string }> {
-  const res = await fetch('/api/admin/claim', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    token?: string;
-    username?: string;
-    mutationSecret?: string;
-    mutationHash?: string;
-    error?: string;
-  }>(res);
-  if (!res.ok || !data?.ok || !data.token) {
-    throw new Error(data?.error || 'Failed to initialize admin account.');
-  }
-  return {
-    token: data.token,
-    username: data.username || params.username,
-    mutationSecret: data.mutationSecret || '',
-    mutationHash: data.mutationHash || '',
-  };
-}
-
-export async function loginAdminOnServer(params: {
-  username: string;
-  password: string;
-}): Promise<{ token: string; username: string; mutationSecret: string; mutationHash: string }> {
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    token?: string;
-    username?: string;
-    mutationSecret?: string;
-    mutationHash?: string;
-    error?: string;
-  }>(res);
-  if (!res.ok || !data?.ok || !data.token) {
-    throw new Error(data?.error || 'Invalid admin username or password.');
-  }
-  return {
-    token: data.token,
-    username: data.username || params.username,
-    mutationSecret: data.mutationSecret || '',
-    mutationHash: data.mutationHash || '',
-  };
-}
-
-export async function verifyAdminTokenOnServer(
-  token: string
-): Promise<{ ok: boolean; username?: string; mutationSecret?: string; mutationHash?: string }> {
-  const res = await fetch('/api/admin/verify', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    username?: string;
-    mutationSecret?: string;
-    mutationHash?: string;
-  }>(res);
-  if (!res.ok || !data?.ok) {
-    return { ok: false };
-  }
-  return {
-    ok: true,
-    username: data.username,
-    mutationSecret: data.mutationSecret,
-    mutationHash: data.mutationHash,
-  };
-}
-
-export async function saveAdminSiteConfig(
-  token: string,
-  config: Omit<SiteConfig, 'updatedAt'>
-): Promise<SiteConfig> {
-  const res = await fetch('/api/admin/site-config', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(config),
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    appliedOnServer?: boolean;
-    config?: Omit<SiteConfig, 'updatedAt'>;
-    mutationSecret?: string;
-    mutationHash?: string;
-    error?: string;
-  }>(res);
-
-  if (!res.ok || !data?.ok || !data.config) {
-    throw new Error(data?.error || 'Unable to save site settings.');
-  }
-
-  if (!data.appliedOnServer) {
-    if (!data.mutationSecret || !data.mutationHash) {
-      throw new Error('Missing admin mutation proof.');
-    }
-    try {
-      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
-        batch.set(doc(db, 'siteConfig', 'public'), {
-          ...data.config,
-          updatedAt: serverTimestamp(),
-        });
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'siteConfig/public');
-    }
-  }
-
-  return { ...data.config, updatedAt: new Date() };
-}
-
-export async function toggleAdminPinPost(
-  token: string,
-  postId: string,
-  isPinned: boolean
-): Promise<void> {
-  const res = await fetch('/api/admin/posts/pin', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ postId, isPinned }),
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    appliedOnServer?: boolean;
-    mutationSecret?: string;
-    mutationHash?: string;
-    error?: string;
-  }>(res);
-
-  if (!res.ok || !data?.ok) {
-    throw new Error(data?.error || 'Unable to update pin state.');
-  }
-
-  if (!data.appliedOnServer) {
-    if (!data.mutationSecret || !data.mutationHash) {
-      throw new Error('Missing admin mutation proof.');
-    }
-    try {
-      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
-        batch.update(doc(db, 'posts', postId), {
-          isPinned,
-          pinnedAt: isPinned ? serverTimestamp() : null,
-        });
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `posts/${postId}`);
-    }
-  }
-}
-
-export async function deleteAdminPost(token: string, post: Post): Promise<void> {
-  const res = await fetch('/api/admin/posts/delete', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ postId: post.id, imageKeys: post.imageKeys }),
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    appliedOnServer?: boolean;
-    mutationSecret?: string;
-    mutationHash?: string;
-    error?: string;
-  }>(res);
-
-  if (!res.ok || !data?.ok) {
-    throw new Error(data?.error || 'Unable to delete post.');
-  }
-
-  if (!data.appliedOnServer) {
-    if (!data.mutationSecret || !data.mutationHash) {
-      throw new Error('Missing admin mutation proof.');
-    }
-    try {
-      await commitWithAdminProof(data.mutationSecret, data.mutationHash, (batch) => {
-        batch.delete(doc(db, 'posts', post.id));
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `posts/${post.id}`);
-    }
-  }
-}
-
-export async function fetchAdminReports(token: string): Promise<{
-  reports: AdminReportItem[];
-  serverFirestoreUnavailable: boolean;
-}> {
-  const res = await fetch('/api/admin/reports', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const data = await parseJsonSafely<{
-    ok?: boolean;
-    reports?: AdminReportItem[];
-    serverFirestoreUnavailable?: boolean;
-    error?: string;
-  }>(res);
-
-  if (!res.ok || !data?.ok) {
-    throw new Error(data?.error || 'Unable to load reports.');
-  }
-  return {
-    reports: Array.isArray(data.reports) ? data.reports : [],
-    serverFirestoreUnavailable: Boolean(data.serverFirestoreUnavailable),
-  };
-}
-
-export async function updateAdminReportStatus(
-  token: string,
-  reportId: string,
-  status: 'reviewed' | 'dismissed' | 'action_taken'
-): Promise<void> {
-  const res = await fetch('/api/admin/reports/status', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ reportId, status }),
-  });
-  const data = await parseJsonSafely<{ ok?: boolean; error?: string }>(res);
-  if (!res.ok || !data?.ok) {
-    throw new Error(data?.error || 'Unable to update report status.');
-  }
-}

@@ -1,4 +1,5 @@
 import type { PendingImage } from '../types';
+import { getOrCreateVisitorId } from './identity';
 import { getSupabaseClient, SUPABASE_BUCKET } from './supabaseClient';
 
 export const MAX_IMAGES_PER_POST = 3;
@@ -144,11 +145,14 @@ async function uploadViaRelay(
   objectKey: string,
   image: PendingImage
 ): Promise<{ publicUrl: string; objectKey: string }> {
+  const visitorId = getOrCreateVisitorId();
   const relayRes = await fetch('/api/uploads/relay', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': image.mimeType,
       'X-Object-Key': objectKey,
+      'x-dm-visitor-id': visitorId,
     },
     body: image.blob,
   });
@@ -177,12 +181,15 @@ export async function uploadPendingImageToSupabase(image: PendingImage): Promise
   publicUrl: string;
   objectKey: string;
 }> {
+  const visitorId = getOrCreateVisitorId();
   const prepRes = await fetch('/api/uploads/prepare', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       contentType: image.mimeType,
       contentLength: image.compressedBytes,
+      visitorId,
     }),
   });
 

@@ -13,7 +13,10 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Ban,
   Bell,
+  Clock,
+  EyeOff,
   Flame,
   Heart,
   Home,
@@ -22,6 +25,7 @@ import {
   MessageSquare,
   Moon,
   PenSquare,
+  RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -33,20 +37,24 @@ import type {
   AppNotification,
   FeedSort,
   FeedTab,
+  ModerationOverlays,
   ModerationSettings,
   NotificationPreferences,
   Post,
   SiteConfig,
+  VisitorRestrictionState,
 } from '../types';
 import {
+  applyModerationOverlaysToPosts,
   DEFAULT_SITE_CONFIG,
+  EMPTY_MODERATION_OVERLAYS,
   ensureVoterId,
   fetchCommunityStats,
   fetchMyPosts,
   fetchPostsPage,
+  fetchPublicRuntimeConfig,
   fetchServerHealth,
   fetchSinglePost,
-  fetchSiteConfig,
   findUnavailablePostIds,
   heartbeatVisitorPresence,
 } from '../lib/api';
@@ -128,9 +136,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     targetType: 'post' | 'comment';
     targetId: string;
     postId: string;
+    targetSnapshot?: string;
+    targetAuthorAlias?: string;
   } | null>(null);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [moderationOverlays, setModerationOverlays] = useState<ModerationOverlays>(
+    EMPTY_MODERATION_OVERLAYS
+  );
+  const [restriction, setRestriction] = useState<VisitorRestrictionState>({ restricted: false });
   const [configLoaded, setConfigLoaded] = useState(false);
 
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
@@ -246,14 +260,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setActivePostsCount(stats.activePostsCount);
   }, []);
 
+  const refreshRuntimeConfig = useCallback(async () => {
+    try {
+      const runtime = await fetchPublicRuntimeConfig();
+      setSiteConfig(runtime.config);
+      setModerationOverlays(runtime.moderationOverlays);
+      setRestriction(runtime.restriction);
+    } finally {
+      setConfigLoaded(true);
+    }
+  }, []);
+
   useEffect(() => {
-    void fetchSiteConfig()
-      .then((cfg) => {
-        setSiteConfig(cfg);
-      })
-      .finally(() => {
-        setConfigLoaded(true);
-      });
+    void refreshRuntimeConfig();
     void testFirestoreConnection();
     void ensureVoterId().then(setVoterId);
     void getAuthorKeyHash().then(setAuthorKeyHash);
@@ -286,15 +305,18 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       }
     };
 
-    void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
+    void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then((nextRestriction) => {
+      setRestriction(nextRestriction);
       void refreshStats();
     });
 
     const heartbeatTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
+        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then((nextRestriction) => {
+          setRestriction(nextRestriction);
           void refreshStats();
         });
+        void refreshRuntimeConfig();
       }
     }, 30_000);
 
@@ -302,9 +324,11 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       if (document.visibilityState === 'visible') {
         visibleSince = Date.now();
         setPermissionState(getBrowserNotificationPermission());
-        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then(() => {
+        void heartbeatVisitorPresence(visitorId, getMaxSessionSec()).then((nextRestriction) => {
+          setRestriction(nextRestriction);
           void refreshStats();
         });
+        void refreshRuntimeConfig();
       } else if (visibleSince > 0) {
         activeMs += Date.now() - visibleSince;
         visibleSince = 0;
@@ -348,12 +372,13 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
     };
-  }, [refreshStats, pruneDeletedNotifications, pushNotification]);
+  }, [refreshRuntimeConfig, refreshStats, pruneDeletedNotifications, pushNotification]);
 
   useEffect(() => {
     if (
       !configLoaded ||
       siteConfig.maintenanceMode ||
+      !siteConfig.enableNotifications ||
       !authorKeyHash ||
       !notifPrefs.enabled ||
       permissionState !== 'granted' ||
@@ -368,7 +393,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }).then(() => {
       void getCurrentPushStatus().then(setPushStatus);
     });
-  }, [configLoaded, siteConfig.maintenanceMode, authorKeyHash, notifPrefs.enabled, permissionState]);
+  }, [
+    configLoaded,
+    siteConfig.maintenanceMode,
+    siteConfig.enableNotifications,
+    authorKeyHash,
+    notifPrefs.enabled,
+    permissionState,
+  ]);
 
   // Real-time listener for newly uploaded posts and deleted posts
   useEffect(() => {
@@ -639,6 +671,16 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const moderationSettings: ModerationSettings = useMemo(
     () => ({
       postingEnabled: siteConfig.postingEnabled,
+      enableTextPosts: siteConfig.enableTextPosts,
+      enableImagePosts: siteConfig.enableImagePosts,
+      enableComments: siteConfig.enableComments,
+      enableReplies: siteConfig.enableReplies,
+      enableLikes: siteConfig.enableLikes,
+      enableDislikes: siteConfig.enableDislikes,
+      enableNotifications: siteConfig.enableNotifications,
+      enablePublicFeed: siteConfig.enablePublicFeed,
+      enableReporting: siteConfig.enableReporting,
+      enableNewVisitorInteractions: siteConfig.enableNewVisitorInteractions,
       maxPostLength: siteConfig.maxPostLength,
       maxImagesPerPost: siteConfig.maxImagesPerPost,
       postRetentionDays: siteConfig.postRetentionDays,
@@ -739,7 +781,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
   const displayedPosts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return posts
+    return applyModerationOverlaysToPosts(posts, moderationOverlays)
       .filter((p) => {
         if (selectedTopic && !p.topics.includes(selectedTopic)) {
           return false;
@@ -755,6 +797,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         const aPinned = Boolean(a.isPinned);
         const bPinned = Boolean(b.isPinned);
         if (aPinned !== bPinned) return aPinned ? -1 : 1;
+        const aFeatured = Boolean(a.isFeatured);
+        const bFeatured = Boolean(b.isFeatured);
+        if (aFeatured !== bFeatured) return aFeatured ? -1 : 1;
         if (aPinned && bPinned) {
           const aT = a.pinnedAt?.getTime() || a.createdAt.getTime();
           const bT = b.pinnedAt?.getTime() || b.createdAt.getTime();
@@ -762,7 +807,18 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         }
         return 0;
       });
-  }, [posts, searchQuery, selectedTopic]);
+  }, [posts, moderationOverlays, searchQuery, selectedTopic]);
+
+  const visibleMyPosts = useMemo(
+    () => applyModerationOverlaysToPosts(myPosts, moderationOverlays),
+    [myPosts, moderationOverlays]
+  );
+
+  const effectiveSinglePost = useMemo(() => {
+    if (!singlePost) return null;
+    const [filtered] = applyModerationOverlaysToPosts([singlePost], moderationOverlays);
+    return filtered || null;
+  }, [singlePost, moderationOverlays]);
 
   function handleLogoHomeRefresh() {
     setActiveTab('home');
@@ -933,7 +989,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setNotifPrefs(nextPrefs);
     saveNotificationPreferences(nextPrefs);
 
-    if (enableNotifications) {
+    if (enableNotifications && siteConfig.enableNotifications) {
       const perm = await requestBrowserNotificationPermission();
       setPermissionState(perm);
       if (perm === 'granted') {
@@ -998,7 +1054,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 </p>
               )}
             </div>
-            <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.06] p-4 space-y-2">
+            <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.06] p-4 space-y-2.5">
               <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#B91C1C] dark:text-[#EF4444]">
                 <ShieldAlert className="w-4 h-4" />
                 <span>Under Maintenance</span>
@@ -1006,6 +1062,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-wrap">
                 {siteConfig.maintenanceMessage}
               </p>
+              {siteConfig.maintenanceEta && (
+                <div className="pt-1 flex items-center justify-center gap-1.5 text-xs font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
+                  <Clock className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
+                  <span>Estimated return: {siteConfig.maintenanceEta}</span>
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -1185,6 +1247,46 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
         {/* Center Unified Feed Column */}
         <main className="flex-1 min-w-0 max-w-[680px] mx-auto w-full space-y-4">
+          {restriction.restricted && (
+            <div
+              role="alert"
+              className="rounded-2xl bg-red-50 dark:bg-[#B91C1C]/15 border border-red-200 dark:border-[#EF4444]/40 px-4 py-3.5 flex items-start justify-between gap-3 text-xs"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Ban className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444] shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-red-800 dark:text-red-200">
+                    {restriction.kicked
+                      ? 'Active session disconnected by moderator'
+                      : restriction.banType === 'permanent'
+                        ? 'Your anonymous access is permanently restricted'
+                        : 'Your anonymous access is temporarily restricted'}
+                  </div>
+                  {restriction.reason && (
+                    <p className="text-red-700 dark:text-red-300 leading-relaxed">
+                      Reason: {restriction.reason}
+                    </p>
+                  )}
+                  {restriction.expiresAt && !restriction.kicked && (
+                    <p className="font-mono-tabular text-[11px] text-red-600 dark:text-red-400">
+                      Restriction ends: {new Date(restriction.expiresAt).toLocaleString()}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {restriction.kicked && (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-3 py-1.5 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reload
+                </button>
+              )}
+            </div>
+          )}
+
           {postId ? (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1203,12 +1305,24 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   <Loader2 className="w-6 h-6 animate-spin text-[#B91C1C]" />
                   <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">Loading post...</p>
                 </div>
-              ) : singlePost ? (
+              ) : !siteConfig.enablePublicFeed ? (
+                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-2.5">
+                  <EyeOff className="w-6 h-6 text-[#B91C1C] dark:text-[#EF4444] mx-auto" />
+                  <h2 className="text-base font-semibold">Public feed temporarily hidden</h2>
+                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                    The administrator has temporarily paused public feed viewing.
+                  </p>
+                </div>
+              ) : effectiveSinglePost ? (
                 <PostCard
-                  post={singlePost}
+                  post={effectiveSinglePost}
                   voterId={voterId}
-                  canManage={Boolean(authorKeyHash && singlePost.authorKeyHash === authorKeyHash)}
+                  canManage={Boolean(
+                    authorKeyHash && effectiveSinglePost.authorKeyHash === authorKeyHash
+                  )}
                   defaultExpandComments={true}
+                  settings={moderationSettings}
+                  moderationOverlays={moderationOverlays}
                   onTopicClick={handleTopicSelection}
                   onPostUpdated={handlePostUpdated}
                   onPostDeleted={handlePostDeleted}
@@ -1218,7 +1332,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-3">
                   <h2 className="text-base font-semibold">Post unavailable</h2>
                   <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                    This post may have been deleted or expired after 30 days.
+                    This post may have been deleted, hidden by moderation, or expired after 30 days.
                   </p>
                   <Link
                     to="/"
@@ -1232,7 +1346,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
             </div>
           ) : (
             <>
-              {siteConfig.announcementBanner.trim() && (
+              {siteConfig.announcementEnabled && siteConfig.announcementBanner.trim() && (
                 <div className="rounded-xl bg-white dark:bg-[#151515] border border-[#B91C1C]/35 px-4 py-3 flex items-start gap-2.5 text-xs text-zinc-800 dark:text-zinc-200">
                   <Megaphone className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444] shrink-0 mt-0.5" />
                   <p className="leading-relaxed">{siteConfig.announcementBanner}</p>
@@ -1240,7 +1354,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               )}
 
               {/* Home Tab: Search Bar + Top Feed Filter Options */}
-              {activeTab === 'home' && (
+              {activeTab === 'home' && siteConfig.enablePublicFeed && (
                 <div className="space-y-2.5">
                   <div className="relative">
                     <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1286,16 +1400,26 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               {/* Tab Views */}
               {activeTab === 'write' ? (
                 <div className="space-y-6">
-                  <PostComposer
-                    settings={moderationSettings}
-                    storageConfigured={storageConfigured}
-                    inputRef={composerTextareaRef}
-                    onPostCreated={(created) => {
-                      setPosts((prev) => [created, ...prev]);
-                      setMyPosts((prev) => [created, ...prev]);
-                      setActivePostsCount((c) => c + 1);
-                    }}
-                  />
+                  {restriction.restricted && !restriction.kicked ? (
+                    <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-7 text-center space-y-2">
+                      <Ban className="w-6 h-6 text-[#B91C1C] dark:text-[#EF4444] mx-auto" />
+                      <h2 className="text-sm font-semibold">Posting restricted</h2>
+                      <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                        {restriction.reason || 'Posting is disabled for your current session.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <PostComposer
+                      settings={moderationSettings}
+                      storageConfigured={storageConfigured}
+                      inputRef={composerTextareaRef}
+                      onPostCreated={(created) => {
+                        setPosts((prev) => [created, ...prev]);
+                        setMyPosts((prev) => [created, ...prev]);
+                        setActivePostsCount((c) => c + 1);
+                      }}
+                    />
+                  )}
 
                   <section aria-label="Your published posts" className="space-y-3">
                     <div className="flex items-center justify-between px-1">
@@ -1303,7 +1427,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                         Your Posts
                       </h2>
                       <span className="text-xs font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
-                        {myPosts.length} {myPosts.length === 1 ? 'post' : 'posts'}
+                        {visibleMyPosts.length} {visibleMyPosts.length === 1 ? 'post' : 'posts'}
                       </span>
                     </div>
 
@@ -1312,7 +1436,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                         <Loader2 className="w-4 h-4 animate-spin text-[#B91C1C]" />
                         <span>Loading your posts...</span>
                       </div>
-                    ) : myPosts.length === 0 ? (
+                    ) : visibleMyPosts.length === 0 ? (
                       <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-7 text-center space-y-1.5">
                         <p className="text-sm font-medium">You haven&apos;t published any posts yet.</p>
                         <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
@@ -1321,12 +1445,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                       </div>
                     ) : (
                       <div className="space-y-4">
-                        {myPosts.map((post) => (
+                        {visibleMyPosts.map((post) => (
                           <PostCard
                             key={post.id}
                             post={post}
                             voterId={voterId}
                             canManage={true}
+                            settings={moderationSettings}
+                            moderationOverlays={moderationOverlays}
                             onTopicClick={handleTopicSelection}
                             onPostUpdated={handlePostUpdated}
                             onPostDeleted={handlePostDeleted}
@@ -1344,6 +1470,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   pushStatus={pushStatus}
                   pushBusy={pushBusy}
                   pushMessage={pushMessage}
+                  notificationsDisabledByAdmin={!siteConfig.enableNotifications}
                   notifications={notifications}
                   onToggleMaster={handleToggleNotificationsMaster}
                   onUpdatePrefs={handleUpdateNotifPrefs}
@@ -1356,13 +1483,21 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <div className="space-y-4">
                   <CommunityPanels
                     activePostsCount={activePostsCount}
-                    posts={posts}
+                    posts={displayedPosts}
                     selectedTopic={selectedTopic}
                     retentionDays={siteConfig.postRetentionDays}
                     communityDescription={siteConfig.communityDescription}
                     guidelines={siteConfig.guidelines}
                     onSelectTopic={handleTopicSelection}
                   />
+                </div>
+              ) : !siteConfig.enablePublicFeed ? (
+                <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-2.5">
+                  <EyeOff className="w-6 h-6 text-[#B91C1C] dark:text-[#EF4444] mx-auto" />
+                  <h2 className="text-base font-semibold">Public feed temporarily hidden</h2>
+                  <p className="text-xs text-zinc-500 dark:text-[#A1A1AA] max-w-sm mx-auto leading-relaxed">
+                    The administrator has temporarily paused public feed browsing. Check back shortly.
+                  </p>
                 </div>
               ) : (
                 <>
@@ -1410,7 +1545,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                           ? 'Try clearing your search or topic filter.'
                           : 'Switch to Write a Post to publish the first post.'}
                       </p>
-                      {!searchQuery && !selectedTopic && (
+                      {!searchQuery && !selectedTopic && siteConfig.postingEnabled && (
                         <button
                           type="button"
                           onClick={openWriteTab}
@@ -1429,6 +1564,8 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                           post={post}
                           voterId={voterId}
                           canManage={Boolean(authorKeyHash && post.authorKeyHash === authorKeyHash)}
+                          settings={moderationSettings}
+                          moderationOverlays={moderationOverlays}
                           onTopicClick={handleTopicSelection}
                           onPostUpdated={handlePostUpdated}
                           onPostDeleted={handlePostDeleted}
@@ -1461,7 +1598,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         <aside className="hidden xl:block w-80 shrink-0 sticky top-6">
           <CommunityPanels
             activePostsCount={activePostsCount}
-            posts={posts}
+            posts={displayedPosts}
             selectedTopic={selectedTopic}
             retentionDays={siteConfig.postRetentionDays}
             communityDescription={siteConfig.communityDescription}

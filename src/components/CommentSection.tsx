@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CornerDownRight, Flag, Loader2, Send } from 'lucide-react';
-import type { CommentItem } from '../types';
+import type { CommentItem, ModerationOverlays, ModerationSettings } from '../types';
 import { formatRelativeTime, generateAnonymousAlias } from '../lib/identity';
 import {
+  applyModerationOverlaysToComments,
   createComment,
+  DEFAULT_MODERATION_SETTINGS,
+  EMPTY_MODERATION_OVERLAYS,
   fetchPostComments,
   getReadableErrorMessage,
   validateContentOnServer,
@@ -14,13 +17,17 @@ import { triggerInteractionWebPush } from '../lib/notifications';
 interface CommentSectionProps {
   postId: string;
   postExpiresAt: Date | null;
+  settings?: ModerationSettings;
+  moderationOverlays?: ModerationOverlays;
   onCommentAdded: () => void;
-  onReportComment: (commentId: string) => void;
+  onReportComment: (comment: { id: string; content: string; authorAlias: string }) => void;
 }
 
 export function CommentSection({
   postId,
   postExpiresAt,
+  settings = DEFAULT_MODERATION_SETTINGS,
+  moderationOverlays = EMPTY_MODERATION_OVERLAYS,
   onCommentAdded,
   onReportComment,
 }: CommentSectionProps) {
@@ -33,6 +40,9 @@ export function CommentSection({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cooldownUntil, setCooldownUntil] = useState<number>(0);
+
+  const canComment = settings.enableComments && settings.enableNewVisitorInteractions;
+  const canReply = canComment && settings.enableReplies;
 
   useEffect(() => {
     let active = true;
@@ -53,9 +63,10 @@ export function CommentSection({
   }, [postId]);
 
   const { topLevel, repliesByParent } = useMemo(() => {
+    const moderated = applyModerationOverlaysToComments(comments, moderationOverlays);
     const top: CommentItem[] = [];
     const map = new Map<string, CommentItem[]>();
-    for (const c of comments) {
+    for (const c of moderated) {
       if (!c.parentCommentId) {
         top.push(c);
       } else {
@@ -65,11 +76,21 @@ export function CommentSection({
       }
     }
     return { topLevel: top, repliesByParent: map };
-  }, [comments]);
+  }, [comments, moderationOverlays]);
 
   async function handleSubmit(e: React.FormEvent, parentCommentId: string) {
     e.preventDefault();
-    const raw = parentCommentId ? replyText : commentText;
+    const isReply = Boolean(parentCommentId);
+    if (!canComment) {
+      setError('Comments are currently paused by the administrator.');
+      return;
+    }
+    if (isReply && !canReply) {
+      setError('Replies are currently paused by the administrator.');
+      return;
+    }
+
+    const raw = isReply ? replyText : commentText;
     if (!raw.trim() || submitting) return;
 
     const remainingSec = Math.ceil((cooldownUntil - Date.now()) / 1000);
@@ -87,6 +108,7 @@ export function CommentSection({
         content: raw,
         authorAlias: resolvedName,
         maxLength: 1000,
+        isReply,
       });
 
       const created = await createComment({
@@ -105,7 +127,9 @@ export function CommentSection({
       } else {
         setCommentText('');
       }
-      void triggerInteractionWebPush({ postId, kind: 'comment' });
+      if (settings.enableNotifications) {
+        void triggerInteractionWebPush({ postId, kind: 'comment' });
+      }
       onCommentAdded();
     } catch (err) {
       setError(getReadableErrorMessage(err, 'Unable to post comment.'));
@@ -116,55 +140,61 @@ export function CommentSection({
 
   return (
     <div className="border-t border-zinc-200 dark:border-white/[0.06] bg-zinc-50/70 dark:bg-[#111111] px-4 sm:px-5 py-4 space-y-4">
-      <form onSubmit={(e) => handleSubmit(e, '')} className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA]">
-          <div className="flex items-center gap-2 min-w-0">
-            <span>Commenting as</span>
+      {canComment ? (
+        <form onSubmit={(e) => handleSubmit(e, '')} className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-[#A1A1AA]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span>Commenting as</span>
+              <input
+                type="text"
+                value={authorName}
+                onChange={(e) => setAuthorName(e.target.value)}
+                placeholder="Anonymous"
+                maxLength={36}
+                disabled={submitting}
+                className="w-36 sm:w-44 h-7 rounded-lg bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-2 text-xs font-medium text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
+              />
+              <button
+                type="button"
+                onClick={() => setAuthorName(generateAnonymousAlias())}
+                disabled={submitting}
+                className="text-[11px] text-zinc-500 hover:text-[#B91C1C] dark:hover:text-[#EF4444] whitespace-nowrap"
+              >
+                Random
+              </button>
+            </div>
+            <span className="font-mono-tabular">{commentText.length}/1000</span>
+          </div>
+          <div className="flex gap-2">
             <input
               type="text"
-              value={authorName}
-              onChange={(e) => setAuthorName(e.target.value)}
-              placeholder="Anonymous"
-              maxLength={36}
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              maxLength={1000}
+              placeholder="Add an anonymous comment..."
               disabled={submitting}
-              className="w-36 sm:w-44 h-7 rounded-lg bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-2 text-xs font-medium text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
+              className="flex-1 min-w-0 min-h-[42px] rounded-xl bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3.5 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
             />
             <button
-              type="button"
-              onClick={() => setAuthorName(generateAnonymousAlias())}
-              disabled={submitting}
-              className="text-[11px] text-zinc-500 hover:text-[#B91C1C] dark:hover:text-[#EF4444] whitespace-nowrap"
+              type="submit"
+              disabled={submitting || !commentText.trim()}
+              aria-label="Send comment"
+              className="min-h-[42px] px-4 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
-              Random
+              {submitting && !replyingTo ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">Comment</span>
             </button>
           </div>
-          <span className="font-mono-tabular">{commentText.length}/1000</span>
+        </form>
+      ) : (
+        <div className="rounded-xl bg-zinc-100 dark:bg-[#191919] border border-zinc-200 dark:border-white/[0.06] px-3.5 py-2.5 text-xs text-zinc-500 dark:text-[#A1A1AA]">
+          New comments are currently paused by the administrator.
         </div>
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={commentText}
-            onChange={(e) => setCommentText(e.target.value)}
-            maxLength={1000}
-            placeholder="Add an anonymous comment..."
-            disabled={submitting}
-            className="flex-1 min-w-0 min-h-[42px] rounded-xl bg-white dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3.5 text-sm text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 focus:outline-none focus:border-[#B91C1C]"
-          />
-          <button
-            type="submit"
-            disabled={submitting || !commentText.trim()}
-            aria-label="Send comment"
-            className="min-h-[42px] px-4 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-          >
-            {submitting && !replyingTo ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
-            <span className="hidden sm:inline">Comment</span>
-          </button>
-        </div>
-      </form>
+      )}
 
       {error && (
         <p className="text-xs text-red-600 dark:text-red-400" role="alert">
@@ -179,7 +209,7 @@ export function CommentSection({
         </div>
       ) : topLevel.length === 0 ? (
         <p className="text-xs text-zinc-500 dark:text-[#A1A1AA] py-1">
-          No comments yet. Start the thread below.
+          No comments yet.{canComment ? ' Start the thread below.' : ''}
         </p>
       ) : (
         <div className="space-y-3">
@@ -200,24 +230,34 @@ export function CommentSection({
                     </div>
                     {!comment.isRemoved && (
                       <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReplyingTo(replyingTo === comment.id ? null : comment.id);
-                            setReplyText('');
-                          }}
-                          className="text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] px-2 py-1 rounded-md transition-colors whitespace-nowrap"
-                        >
-                          Reply
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onReportComment(comment.id)}
-                          aria-label="Report comment"
-                          className="p-1.5 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
-                        >
-                          <Flag className="w-3.5 h-3.5" />
-                        </button>
+                        {canReply && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplyingTo(replyingTo === comment.id ? null : comment.id);
+                              setReplyText('');
+                            }}
+                            className="text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] px-2 py-1 rounded-md transition-colors whitespace-nowrap"
+                          >
+                            Reply
+                          </button>
+                        )}
+                        {settings.enableReporting && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onReportComment({
+                                id: comment.id,
+                                content: comment.content,
+                                authorAlias: comment.authorAlias,
+                              })
+                            }
+                            aria-label="Report comment"
+                            className="p-1.5 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
+                          >
+                            <Flag className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -232,7 +272,7 @@ export function CommentSection({
                   </p>
                 </div>
 
-                {replyingTo === comment.id && (
+                {replyingTo === comment.id && canReply && (
                   <form
                     onSubmit={(e) => handleSubmit(e, comment.id)}
                     className="ml-5 sm:ml-7 flex gap-2 items-center"
@@ -274,10 +314,16 @@ export function CommentSection({
                               {formatRelativeTime(reply.createdAt)}
                             </span>
                           </div>
-                          {!reply.isRemoved && (
+                          {!reply.isRemoved && settings.enableReporting && (
                             <button
                               type="button"
-                              onClick={() => onReportComment(reply.id)}
+                              onClick={() =>
+                                onReportComment({
+                                  id: reply.id,
+                                  content: reply.content,
+                                  authorAlias: reply.authorAlias,
+                                })
+                              }
                               aria-label="Report reply"
                               className="p-1 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
                             >

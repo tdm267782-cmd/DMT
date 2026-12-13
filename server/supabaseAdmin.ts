@@ -1,0 +1,1342 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { getSupabaseUrl, deleteSupabaseImages, SUPABASE_BUCKET } from './supabase.ts';
+
+function stripQuotes(val: string): string {
+  return val.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
+export function getSupabaseServiceClient(): SupabaseClient | null {
+  const url = getSupabaseUrl();
+  const key = stripQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
+  if (!url || !key) return null;
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+export function isMissingRelationError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    err.code === '42P01' ||
+    err.code === 'PGRST205' ||
+    err.code === '42703' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Centralized Website Controls & Maintenance Mode
+// ---------------------------------------------------------------------------
+export interface SiteControlsState {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  maintenanceEta: string | null;
+  siteName: string;
+  siteSubtitle: string;
+  logoUrl: string;
+  communityDescription: string;
+  announcementEnabled: boolean;
+  announcementBanner: string;
+  announcementStartAt: string | null;
+  announcementEndAt: string | null;
+  enableTextPosts: boolean;
+  enableImagePosts: boolean;
+  enableComments: boolean;
+  enableReplies: boolean;
+  enableLikes: boolean;
+  enableDislikes: boolean;
+  enableNotifications: boolean;
+  enablePublicFeed: boolean;
+  enableReporting: boolean;
+  enableNewVisitorInteractions: boolean;
+  postingEnabled: boolean;
+  maxPostLength: number;
+  maxImagesPerPost: number;
+  postRetentionDays: number;
+  guidelines: string[];
+  updatedAt: string | null;
+}
+
+export const DEFAULT_SITE_CONTROLS: SiteControlsState = {
+  maintenanceMode: false,
+  maintenanceMessage:
+    'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
+  maintenanceEta: null,
+  siteName: 'DARK MONASTALKS',
+  siteSubtitle: 'SINCE 2026',
+  logoUrl: '/assets/aistudio/logo.webp',
+  communityDescription:
+    'An anonymous confession and campus discussion wall. Speak freely without an account.',
+  announcementEnabled: false,
+  announcementBanner: '',
+  announcementStartAt: null,
+  announcementEndAt: null,
+  enableTextPosts: true,
+  enableImagePosts: true,
+  enableComments: true,
+  enableReplies: true,
+  enableLikes: true,
+  enableDislikes: true,
+  enableNotifications: true,
+  enablePublicFeed: true,
+  enableReporting: true,
+  enableNewVisitorInteractions: true,
+  postingEnabled: true,
+  maxPostLength: 2000,
+  maxImagesPerPost: 3,
+  postRetentionDays: 30,
+  guidelines: [
+    'No harassment, threats, hate speech, or targeted bullying.',
+    'Never share private personal details, addresses, or phone numbers.',
+    'Text-only posts stay permanently; photo posts purge after 30 days.',
+    'Rate limits and spam filters protect against flooding and abuse.',
+  ],
+  updatedAt: null,
+};
+
+function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
+  const guidelines = Array.isArray(row.guidelines)
+    ? row.guidelines.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+    : DEFAULT_SITE_CONTROLS.guidelines;
+
+  const announcementMsg =
+    typeof row.announcement_message === 'string' ? row.announcement_message : '';
+  const announcementEnabled =
+    row.announcement_enabled === undefined
+      ? announcementMsg.trim().length > 0
+      : Boolean(row.announcement_enabled);
+
+  return {
+    maintenanceMode: Boolean(row.maintenance_mode),
+    maintenanceMessage:
+      typeof row.maintenance_message === 'string' && row.maintenance_message.trim()
+        ? row.maintenance_message.trim()
+        : DEFAULT_SITE_CONTROLS.maintenanceMessage,
+    maintenanceEta: typeof row.maintenance_eta === 'string' ? row.maintenance_eta : null,
+    siteName:
+      typeof row.site_name === 'string' && row.site_name.trim()
+        ? row.site_name.trim()
+        : DEFAULT_SITE_CONTROLS.siteName,
+    siteSubtitle:
+      typeof row.site_subtitle === 'string'
+        ? row.site_subtitle.trim()
+        : DEFAULT_SITE_CONTROLS.siteSubtitle,
+    logoUrl:
+      typeof row.logo_url === 'string' &&
+      (row.logo_url.startsWith('/') || row.logo_url.startsWith('https://'))
+        ? row.logo_url
+        : DEFAULT_SITE_CONTROLS.logoUrl,
+    communityDescription:
+      typeof row.community_description === 'string'
+        ? row.community_description
+        : DEFAULT_SITE_CONTROLS.communityDescription,
+    announcementEnabled,
+    announcementBanner: announcementMsg,
+    announcementStartAt:
+      typeof row.announcement_start_at === 'string' ? row.announcement_start_at : null,
+    announcementEndAt:
+      typeof row.announcement_end_at === 'string' ? row.announcement_end_at : null,
+    enableTextPosts: row.enable_text_posts === undefined ? true : Boolean(row.enable_text_posts),
+    enableImagePosts: row.enable_image_posts === undefined ? true : Boolean(row.enable_image_posts),
+    enableComments: row.enable_comments === undefined ? true : Boolean(row.enable_comments),
+    enableReplies: row.enable_replies === undefined ? true : Boolean(row.enable_replies),
+    enableLikes: row.enable_likes === undefined ? true : Boolean(row.enable_likes),
+    enableDislikes: row.enable_dislikes === undefined ? true : Boolean(row.enable_dislikes),
+    enableNotifications:
+      row.enable_notifications === undefined ? true : Boolean(row.enable_notifications),
+    enablePublicFeed: row.enable_public_feed === undefined ? true : Boolean(row.enable_public_feed),
+    enableReporting: row.enable_reporting === undefined ? true : Boolean(row.enable_reporting),
+    enableNewVisitorInteractions:
+      row.enable_new_visitor_interactions === undefined
+        ? true
+        : Boolean(row.enable_new_visitor_interactions),
+    postingEnabled: row.posting_enabled === undefined ? true : Boolean(row.posting_enabled),
+    maxPostLength: Math.min(
+      2000,
+      Math.max(200, Number(row.max_post_length) || DEFAULT_SITE_CONTROLS.maxPostLength)
+    ),
+    maxImagesPerPost: Math.min(
+      3,
+      Math.max(0, row.max_images_per_post === undefined ? 3 : Number(row.max_images_per_post))
+    ),
+    postRetentionDays: Math.min(
+      30,
+      Math.max(1, Number(row.post_retention_days) || DEFAULT_SITE_CONTROLS.postRetentionDays)
+    ),
+    guidelines: guidelines.length > 0 ? guidelines : DEFAULT_SITE_CONTROLS.guidelines,
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
+  };
+}
+
+export async function getSiteControls(): Promise<{
+  controls: SiteControlsState;
+  schemaReady: boolean;
+  dbConfigured: boolean;
+  dbError?: string;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    return {
+      controls: { ...DEFAULT_SITE_CONTROLS },
+      schemaReady: false,
+      dbConfigured: false,
+    };
+  }
+
+  try {
+    const { data, error } = await admin
+      .from('site_controls')
+      .select('*')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return {
+          controls: { ...DEFAULT_SITE_CONTROLS },
+          schemaReady: false,
+          dbConfigured: true,
+        };
+      }
+      // Fail closed into maintenance notice on real unexpected DB errors
+      return {
+        controls: {
+          ...DEFAULT_SITE_CONTROLS,
+          maintenanceMode: true,
+          maintenanceMessage: 'Platform configuration check failed temporarily. Please try again shortly.',
+        },
+        schemaReady: true,
+        dbConfigured: true,
+        dbError: error.message,
+      };
+    }
+
+    if (!data) {
+      await admin.from('site_controls').upsert({ id: 'default' }, { onConflict: 'id' });
+      return {
+        controls: { ...DEFAULT_SITE_CONTROLS },
+        schemaReady: true,
+        dbConfigured: true,
+      };
+    }
+
+    return {
+      controls: mapControlsRow(data as Record<string, unknown>),
+      schemaReady: true,
+      dbConfigured: true,
+    };
+  } catch (err) {
+    return {
+      controls: {
+        ...DEFAULT_SITE_CONTROLS,
+        maintenanceMode: true,
+        maintenanceMessage: 'Platform configuration check is temporarily unavailable.',
+      },
+      schemaReady: true,
+      dbConfigured: true,
+      dbError: err instanceof Error ? err.message : 'Database read failed',
+    };
+  }
+}
+
+export function isAnnouncementCurrentlyActive(controls: SiteControlsState): boolean {
+  if (!controls.announcementEnabled || !controls.announcementBanner.trim()) return false;
+  const now = Date.now();
+  if (controls.announcementStartAt) {
+    const startMs = new Date(controls.announcementStartAt).getTime();
+    if (Number.isFinite(startMs) && now < startMs) return false;
+  }
+  if (controls.announcementEndAt) {
+    const endMs = new Date(controls.announcementEndAt).getTime();
+    if (Number.isFinite(endMs) && now > endMs) return false;
+  }
+  return true;
+}
+
+function normalizeOptionalIso(val: unknown): string | null {
+  if (typeof val !== 'string' || !val.trim()) return null;
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+export function sanitizeControlsPatch(
+  raw: Record<string, unknown>,
+  current: SiteControlsState
+): { ok: true; controls: SiteControlsState } | { ok: false; error: string } {
+  const siteName =
+    raw.siteName !== undefined
+      ? typeof raw.siteName === 'string' && raw.siteName.trim()
+        ? raw.siteName.trim().slice(0, 64)
+        : current.siteName
+      : current.siteName;
+
+  const siteSubtitle =
+    raw.siteSubtitle !== undefined
+      ? typeof raw.siteSubtitle === 'string'
+        ? raw.siteSubtitle.trim().slice(0, 48)
+        : current.siteSubtitle
+      : current.siteSubtitle;
+
+  const logoUrl =
+    raw.logoUrl !== undefined
+      ? typeof raw.logoUrl === 'string' && raw.logoUrl.trim()
+        ? raw.logoUrl.trim().slice(0, 512)
+        : current.logoUrl
+      : current.logoUrl;
+
+  if (!logoUrl.startsWith('/') && !logoUrl.startsWith('https://')) {
+    return { ok: false, error: 'Logo URL must start with "/" or "https://".' };
+  }
+
+  const guidelines = Array.isArray(raw.guidelines)
+    ? raw.guidelines
+        .filter((g): g is string => typeof g === 'string')
+        .map((g) => g.trim().slice(0, 200))
+        .filter(Boolean)
+        .slice(0, 10)
+    : current.guidelines;
+
+  const announcementBanner =
+    raw.announcementBanner !== undefined
+      ? typeof raw.announcementBanner === 'string'
+        ? raw.announcementBanner.trim().slice(0, 300)
+        : current.announcementBanner
+      : current.announcementBanner;
+
+  const announcementEnabled =
+    raw.announcementEnabled !== undefined
+      ? Boolean(raw.announcementEnabled)
+      : raw.announcementBanner !== undefined
+        ? announcementBanner.length > 0
+        : current.announcementEnabled;
+
+  const next: SiteControlsState = {
+    maintenanceMode:
+      raw.maintenanceMode !== undefined ? Boolean(raw.maintenanceMode) : current.maintenanceMode,
+    maintenanceMessage:
+      raw.maintenanceMessage !== undefined && typeof raw.maintenanceMessage === 'string'
+        ? raw.maintenanceMessage.trim().slice(0, 500) || DEFAULT_SITE_CONTROLS.maintenanceMessage
+        : current.maintenanceMessage,
+    maintenanceEta:
+      raw.maintenanceEta !== undefined
+        ? normalizeOptionalIso(raw.maintenanceEta)
+        : current.maintenanceEta,
+    siteName,
+    siteSubtitle,
+    logoUrl,
+    communityDescription:
+      raw.communityDescription !== undefined && typeof raw.communityDescription === 'string'
+        ? raw.communityDescription.trim().slice(0, 400)
+        : current.communityDescription,
+    announcementEnabled,
+    announcementBanner,
+    announcementStartAt:
+      raw.announcementStartAt !== undefined
+        ? normalizeOptionalIso(raw.announcementStartAt)
+        : current.announcementStartAt,
+    announcementEndAt:
+      raw.announcementEndAt !== undefined
+        ? normalizeOptionalIso(raw.announcementEndAt)
+        : current.announcementEndAt,
+    enableTextPosts:
+      raw.enableTextPosts !== undefined ? Boolean(raw.enableTextPosts) : current.enableTextPosts,
+    enableImagePosts:
+      raw.enableImagePosts !== undefined ? Boolean(raw.enableImagePosts) : current.enableImagePosts,
+    enableComments:
+      raw.enableComments !== undefined ? Boolean(raw.enableComments) : current.enableComments,
+    enableReplies:
+      raw.enableReplies !== undefined ? Boolean(raw.enableReplies) : current.enableReplies,
+    enableLikes: raw.enableLikes !== undefined ? Boolean(raw.enableLikes) : current.enableLikes,
+    enableDislikes:
+      raw.enableDislikes !== undefined ? Boolean(raw.enableDislikes) : current.enableDislikes,
+    enableNotifications:
+      raw.enableNotifications !== undefined
+        ? Boolean(raw.enableNotifications)
+        : current.enableNotifications,
+    enablePublicFeed:
+      raw.enablePublicFeed !== undefined ? Boolean(raw.enablePublicFeed) : current.enablePublicFeed,
+    enableReporting:
+      raw.enableReporting !== undefined ? Boolean(raw.enableReporting) : current.enableReporting,
+    enableNewVisitorInteractions:
+      raw.enableNewVisitorInteractions !== undefined
+        ? Boolean(raw.enableNewVisitorInteractions)
+        : current.enableNewVisitorInteractions,
+    postingEnabled:
+      raw.postingEnabled !== undefined ? Boolean(raw.postingEnabled) : current.postingEnabled,
+    maxPostLength:
+      raw.maxPostLength !== undefined
+        ? Math.min(2000, Math.max(200, Math.round(Number(raw.maxPostLength) || 2000)))
+        : current.maxPostLength,
+    maxImagesPerPost:
+      raw.maxImagesPerPost !== undefined
+        ? Math.min(3, Math.max(0, Math.round(Number(raw.maxImagesPerPost ?? 3))))
+        : current.maxImagesPerPost,
+    postRetentionDays:
+      raw.postRetentionDays !== undefined
+        ? Math.min(30, Math.max(1, Math.round(Number(raw.postRetentionDays) || 30)))
+        : current.postRetentionDays,
+    guidelines,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return { ok: true, controls: next };
+}
+
+export async function saveSiteControls(
+  controls: SiteControlsState
+): Promise<{ ok: boolean; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    return {
+      ok: false,
+      error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to save site controls.',
+    };
+  }
+
+  const { error } = await admin.from('site_controls').upsert(
+    {
+      id: 'default',
+      maintenance_mode: controls.maintenanceMode,
+      maintenance_message: controls.maintenanceMessage,
+      maintenance_eta: controls.maintenanceEta,
+      site_name: controls.siteName,
+      site_subtitle: controls.siteSubtitle,
+      logo_url: controls.logoUrl,
+      community_description: controls.communityDescription,
+      announcement_enabled: controls.announcementEnabled,
+      announcement_message: controls.announcementBanner,
+      announcement_start_at: controls.announcementStartAt,
+      announcement_end_at: controls.announcementEndAt,
+      enable_text_posts: controls.enableTextPosts,
+      enable_image_posts: controls.enableImagePosts,
+      enable_comments: controls.enableComments,
+      enable_replies: controls.enableReplies,
+      enable_likes: controls.enableLikes,
+      enable_dislikes: controls.enableDislikes,
+      enable_notifications: controls.enableNotifications,
+      enable_public_feed: controls.enablePublicFeed,
+      enable_reporting: controls.enableReporting,
+      enable_new_visitor_interactions: controls.enableNewVisitorInteractions,
+      posting_enabled: controls.postingEnabled,
+      max_post_length: controls.maxPostLength,
+      max_images_per_post: controls.maxImagesPerPost,
+      post_retention_days: controls.postRetentionDays,
+      guidelines: controls.guidelines,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+
+  if (error) {
+    if (isMissingRelationError(error)) {
+      return {
+        ok: false,
+        error: 'Run supabase/admin_control_center.sql in Supabase SQL Editor to persist website controls.',
+      };
+    }
+    return { ok: false, error: error.message || 'Unable to save website controls.' };
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Anonymous Visitor Sessions & Ban Enforcement
+// ---------------------------------------------------------------------------
+export interface VisitorSessionRow {
+  visitor_id: string;
+  author_key_hash: string | null;
+  ip_hash: string | null;
+  ip_hint: string | null;
+  device_browser: string | null;
+  first_seen: string;
+  last_seen: string;
+  max_session_sec: number;
+  session_revoked_before: string | null;
+  posts_count: number;
+  comments_count: number;
+}
+
+export interface VisitorBanRow {
+  id: string;
+  visitor_id: string | null;
+  ip_hash: string | null;
+  ip_hint: string | null;
+  ban_scope: 'kick' | 'visitor' | 'ip' | 'both';
+  ban_type: 'kick' | 'temporary' | 'permanent';
+  reason: string;
+  is_active: boolean;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  created_by: string;
+}
+
+export async function recordVisitorHeartbeat(params: {
+  visitorId: string;
+  authorKeyHash?: string;
+  ipHash: string;
+  ipHint: string;
+  deviceBrowser: string;
+  maxSessionSec?: number;
+  incrementPost?: boolean;
+  incrementComment?: boolean;
+}): Promise<{ ok: boolean }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin || !/^dm_vis_[a-zA-Z0-9_-]{8,80}$/.test(params.visitorId)) {
+    return { ok: false };
+  }
+
+  try {
+    const { data: existing, error: selErr } = await admin
+      .from('visitor_sessions')
+      .select('visitor_id, max_session_sec, posts_count, comments_count')
+      .eq('visitor_id', params.visitorId)
+      .maybeSingle();
+
+    if (selErr && isMissingRelationError(selErr)) {
+      return { ok: false };
+    }
+
+    const nowIso = new Date().toISOString();
+    const safeSec = Math.min(
+      86400,
+      Math.max(
+        Number(existing?.max_session_sec || 0),
+        Math.floor(Number(params.maxSessionSec || 0))
+      )
+    );
+
+    const payload: Record<string, unknown> = {
+      visitor_id: params.visitorId,
+      ip_hash: params.ipHash !== 'unknown' ? params.ipHash : undefined,
+      ip_hint: params.ipHint !== 'unknown' ? params.ipHint : undefined,
+      device_browser: params.deviceBrowser.slice(0, 80),
+      last_seen: nowIso,
+      max_session_sec: safeSec,
+      posts_count: Number(existing?.posts_count || 0) + (params.incrementPost ? 1 : 0),
+      comments_count: Number(existing?.comments_count || 0) + (params.incrementComment ? 1 : 0),
+    };
+
+    if (params.authorKeyHash && /^[a-f0-9]{64}$/i.test(params.authorKeyHash)) {
+      payload.author_key_hash = params.authorKeyHash.toLowerCase();
+    }
+    if (!existing) {
+      payload.first_seen = nowIso;
+    }
+
+    await admin.from('visitor_sessions').upsert(payload, { onConflict: 'visitor_id' });
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function checkVisitorRestriction(params: {
+  visitorId?: string | null;
+  ipHash?: string | null;
+  sessionIssuedAtMs?: number;
+}): Promise<{
+  restricted: boolean;
+  kicked?: boolean;
+  reason?: string;
+  banType?: 'kick' | 'temporary' | 'permanent';
+  banScope?: string;
+  expiresAt?: string | null;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { restricted: false };
+
+  const visitorId =
+    params.visitorId && /^dm_vis_[a-zA-Z0-9_-]{8,80}$/.test(params.visitorId)
+      ? params.visitorId
+      : null;
+  const ipHash = params.ipHash && params.ipHash !== 'unknown' ? params.ipHash : null;
+
+  if (!visitorId && !ipHash) return { restricted: false };
+
+  try {
+    // 1. Check kick revocation timestamp on visitor_sessions
+    if (visitorId) {
+      const { data: vis, error: visErr } = await admin
+        .from('visitor_sessions')
+        .select('session_revoked_before')
+        .eq('visitor_id', visitorId)
+        .maybeSingle();
+
+      if (visErr && isMissingRelationError(visErr)) {
+        return { restricted: false };
+      }
+
+      if (vis?.session_revoked_before) {
+        const revokedMs = new Date(vis.session_revoked_before as string).getTime();
+        // If visitor has not re-issued after kick or was kicked within last 10 minutes
+        if (
+          !params.sessionIssuedAtMs ||
+          params.sessionIssuedAtMs <= revokedMs ||
+          Date.now() - revokedMs < 10 * 60 * 1000
+        ) {
+          // Check if an active non-expired kick record still exists
+          const { data: activeKick } = await admin
+            .from('visitor_bans')
+            .select('reason, expires_at')
+            .eq('visitor_id', visitorId)
+            .eq('ban_type', 'kick')
+            .eq('is_active', true)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+          if (
+            activeKick &&
+            (!activeKick.expires_at || new Date(activeKick.expires_at as string).getTime() > Date.now())
+          ) {
+            return {
+              restricted: true,
+              kicked: true,
+              banType: 'kick',
+              banScope: 'kick',
+              reason:
+                (activeKick.reason as string) ||
+                'Your anonymous session was disconnected by a moderator.',
+              expiresAt: (activeKick.expires_at as string | null) || null,
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Check active bans matching visitorId or ipHash
+    const orFilters: string[] = [];
+    if (visitorId) orFilters.push(`visitor_id.eq.${visitorId}`);
+    if (ipHash) orFilters.push(`ip_hash.eq.${ipHash}`);
+
+    const { data: bans, error: banErr } = await admin
+      .from('visitor_bans')
+      .select('*')
+      .eq('is_active', true)
+      .or(orFilters.join(','))
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    if (banErr || !bans || bans.length === 0) {
+      return { restricted: false };
+    }
+
+    const nowMs = Date.now();
+    const expiredIds: string[] = [];
+
+    for (const row of bans as VisitorBanRow[]) {
+      if (row.expires_at) {
+        const expMs = new Date(row.expires_at).getTime();
+        if (Number.isFinite(expMs) && expMs <= nowMs) {
+          expiredIds.push(row.id);
+          continue;
+        }
+      }
+
+      if (expiredIds.length > 0) {
+        await admin
+          .from('visitor_bans')
+          .update({ is_active: false, revoked_at: new Date().toISOString(), revoked_by: 'system_expiry' })
+          .in('id', expiredIds);
+      }
+
+      return {
+        restricted: true,
+        kicked: row.ban_type === 'kick',
+        reason: row.reason || 'Access restricted by community moderation.',
+        banType: row.ban_type,
+        banScope: row.ban_scope,
+        expiresAt: row.expires_at,
+      };
+    }
+
+    if (expiredIds.length > 0) {
+      await admin
+        .from('visitor_bans')
+        .update({ is_active: false, revoked_at: new Date().toISOString(), revoked_by: 'system_expiry' })
+        .in('id', expiredIds);
+    }
+
+    return { restricted: false };
+  } catch {
+    return { restricted: false };
+  }
+}
+
+export async function listVisitorSessions(limit = 200): Promise<{
+  visitors: VisitorSessionRow[];
+  schemaMissing: boolean;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { visitors: [], schemaMissing: true };
+
+  const { data, error } = await admin
+    .from('visitor_sessions')
+    .select('*')
+    .order('last_seen', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    return { visitors: [], schemaMissing: isMissingRelationError(error) };
+  }
+  return { visitors: (data || []) as VisitorSessionRow[], schemaMissing: false };
+}
+
+export async function listVisitorBans(limit = 300): Promise<{
+  bans: VisitorBanRow[];
+  schemaMissing: boolean;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { bans: [], schemaMissing: true };
+
+  const { data, error } = await admin
+    .from('visitor_bans')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    return { bans: [], schemaMissing: isMissingRelationError(error) };
+  }
+
+  // Mark any expired temporary bans inactive accurately on read
+  const nowMs = Date.now();
+  const rows = (data || []) as VisitorBanRow[];
+  const expiredIds = rows
+    .filter((b) => b.is_active && b.expires_at && new Date(b.expires_at).getTime() <= nowMs)
+    .map((b) => b.id);
+
+  if (expiredIds.length > 0) {
+    await admin
+      .from('visitor_bans')
+      .update({ is_active: false, revoked_at: new Date().toISOString(), revoked_by: 'system_expiry' })
+      .in('id', expiredIds);
+    for (const r of rows) {
+      if (expiredIds.includes(r.id)) {
+        r.is_active = false;
+        r.revoked_at = new Date().toISOString();
+        r.revoked_by = 'system_expiry';
+      }
+    }
+  }
+
+  return { bans: rows, schemaMissing: false };
+}
+
+export async function createVisitorBanOrKick(params: {
+  visitorId?: string | null;
+  ipHash?: string | null;
+  ipHint?: string | null;
+  banScope: 'kick' | 'visitor' | 'ip' | 'both';
+  banType: 'kick' | 'temporary' | 'permanent';
+  durationMinutes?: number;
+  reason: string;
+  adminUsername: string;
+}): Promise<{ ok: boolean; ban?: VisitorBanRow; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    return { ok: false, error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server.' };
+  }
+
+  let resolvedIpHash = params.ipHash || null;
+  let resolvedIpHint = params.ipHint || null;
+
+  if (params.visitorId && (!resolvedIpHash || !resolvedIpHint) && (params.banScope === 'ip' || params.banScope === 'both')) {
+    const { data: vis } = await admin
+      .from('visitor_sessions')
+      .select('ip_hash, ip_hint')
+      .eq('visitor_id', params.visitorId)
+      .maybeSingle();
+    if (vis) {
+      resolvedIpHash = resolvedIpHash || (vis.ip_hash as string | null);
+      resolvedIpHint = resolvedIpHint || (vis.ip_hint as string | null);
+    }
+  }
+
+  if (params.banScope === 'ip' && !resolvedIpHash) {
+    return { ok: false, error: 'No IP hash available for this visitor.' };
+  }
+  if ((params.banScope === 'visitor' || params.banScope === 'kick') && !params.visitorId) {
+    return { ok: false, error: 'Visitor ID is required.' };
+  }
+
+  const now = Date.now();
+  let expiresAt: string | null = null;
+  if (params.banType === 'kick') {
+    // Kick revokes current session token & enforces a short 10m disconnect window unless extended
+    const mins = Math.min(1440, Math.max(1, params.durationMinutes || 10));
+    expiresAt = new Date(now + mins * 60 * 1000).toISOString();
+  } else if (params.banType === 'temporary') {
+    const mins = Math.min(365 * 24 * 60, Math.max(1, params.durationMinutes || 60));
+    expiresAt = new Date(now + mins * 60 * 1000).toISOString();
+  }
+
+  const { data, error } = await admin
+    .from('visitor_bans')
+    .insert({
+      visitor_id: params.visitorId || null,
+      ip_hash: params.banScope === 'ip' || params.banScope === 'both' ? resolvedIpHash : null,
+      ip_hint: params.banScope === 'ip' || params.banScope === 'both' ? resolvedIpHint : null,
+      ban_scope: params.banScope,
+      ban_type: params.banType,
+      reason: params.reason.trim().slice(0, 300) || 'Community guideline violation',
+      is_active: true,
+      expires_at: expiresAt,
+      created_by: params.adminUsername,
+    })
+    .select('*')
+    .single();
+
+  if (error) {
+    return {
+      ok: false,
+      error: isMissingRelationError(error)
+        ? 'Run supabase/admin_control_center.sql in Supabase SQL Editor first.'
+        : error.message,
+    };
+  }
+
+  if (params.visitorId && (params.banType === 'kick' || params.banScope === 'visitor' || params.banScope === 'both')) {
+    await admin
+      .from('visitor_sessions')
+      .update({ session_revoked_before: new Date(now).toISOString() })
+      .eq('visitor_id', params.visitorId);
+  }
+
+  return { ok: true, ban: data as VisitorBanRow };
+}
+
+export async function updateOrRevokeVisitorBan(params: {
+  banId: string;
+  action: 'unban' | 'extend' | 'shorten';
+  minutesDelta?: number;
+  adminUsername: string;
+}): Promise<{ ok: boolean; ban?: VisitorBanRow; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: false, error: 'Supabase admin client unavailable.' };
+
+  const { data: existing, error: getErr } = await admin
+    .from('visitor_bans')
+    .select('*')
+    .eq('id', params.banId)
+    .maybeSingle();
+
+  if (getErr || !existing) {
+    return { ok: false, error: 'Ban record not found.' };
+  }
+
+  if (params.action === 'unban') {
+    const { data, error } = await admin
+      .from('visitor_bans')
+      .update({
+        is_active: false,
+        revoked_at: new Date().toISOString(),
+        revoked_by: params.adminUsername,
+      })
+      .eq('id', params.banId)
+      .select('*')
+      .single();
+
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, ban: data as VisitorBanRow };
+  }
+
+  const baseMs = existing.expires_at
+    ? Math.max(Date.now(), new Date(existing.expires_at as string).getTime())
+    : Date.now();
+  const deltaMins = Math.max(1, Math.min(365 * 24 * 60, params.minutesDelta || 60));
+  const nextExpMs =
+    params.action === 'extend'
+      ? baseMs + deltaMins * 60 * 1000
+      : Math.max(Date.now() + 60_000, baseMs - deltaMins * 60 * 1000);
+
+  const { data, error } = await admin
+    .from('visitor_bans')
+    .update({
+      ban_type: 'temporary',
+      is_active: true,
+      expires_at: new Date(nextExpMs).toISOString(),
+      revoked_at: null,
+      revoked_by: null,
+    })
+    .eq('id', params.banId)
+    .select('*')
+    .single();
+
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, ban: data as VisitorBanRow };
+}
+
+// ---------------------------------------------------------------------------
+// Post & Comment Moderation State Maps
+// ---------------------------------------------------------------------------
+export interface PostModerationRow {
+  post_id: string;
+  is_hidden: boolean;
+  is_pinned: boolean;
+  pinned_at: string | null;
+  is_featured: boolean;
+  featured_at: string | null;
+  edited_content: string | null;
+  edited_at: string | null;
+  is_deleted: boolean;
+  deleted_at: string | null;
+  moderation_note: string | null;
+  updated_at: string;
+}
+
+export interface CommentModerationRow {
+  comment_id: string;
+  post_id: string;
+  parent_comment_id: string;
+  is_hidden: boolean;
+  is_deleted: boolean;
+  moderation_note: string | null;
+  updated_at: string;
+}
+
+export async function getPostModerationMap(): Promise<Map<string, PostModerationRow>> {
+  const map = new Map<string, PostModerationRow>();
+  const admin = getSupabaseServiceClient();
+  if (!admin) return map;
+  try {
+    const { data, error } = await admin.from('post_moderation').select('*').limit(1000);
+    if (error || !data) return map;
+    for (const row of data as PostModerationRow[]) {
+      map.set(row.post_id, row);
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+export async function getCommentModerationMap(): Promise<Map<string, CommentModerationRow>> {
+  const map = new Map<string, CommentModerationRow>();
+  const admin = getSupabaseServiceClient();
+  if (!admin) return map;
+  try {
+    const { data, error } = await admin.from('comment_moderation').select('*').limit(2000);
+    if (error || !data) return map;
+    for (const row of data as CommentModerationRow[]) {
+      map.set(row.comment_id, row);
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+export async function upsertPostModeration(params: {
+  postId: string;
+  action: 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'edit' | 'delete';
+  editedContent?: string;
+  imageKeys?: string[];
+  moderationNote?: string;
+}): Promise<{ ok: boolean; row?: PostModerationRow; imagesDeleted?: number; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: false, error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server.' };
+
+  const { data: existing } = await admin
+    .from('post_moderation')
+    .select('*')
+    .eq('post_id', params.postId)
+    .maybeSingle();
+
+  const nowIso = new Date().toISOString();
+  const base: Record<string, unknown> = {
+    post_id: params.postId,
+    is_hidden: Boolean(existing?.is_hidden),
+    is_pinned: Boolean(existing?.is_pinned),
+    pinned_at: existing?.pinned_at ?? null,
+    is_featured: Boolean(existing?.is_featured),
+    featured_at: existing?.featured_at ?? null,
+    edited_content: existing?.edited_content ?? null,
+    edited_at: existing?.edited_at ?? null,
+    is_deleted: Boolean(existing?.is_deleted),
+    deleted_at: existing?.deleted_at ?? null,
+    moderation_note: params.moderationNote ?? existing?.moderation_note ?? null,
+    updated_at: nowIso,
+  };
+
+  let imagesDeleted = 0;
+  switch (params.action) {
+    case 'hide':
+      base.is_hidden = true;
+      break;
+    case 'restore':
+      base.is_hidden = false;
+      base.is_deleted = false;
+      base.deleted_at = null;
+      break;
+    case 'pin':
+      base.is_pinned = true;
+      base.pinned_at = nowIso;
+      break;
+    case 'unpin':
+      base.is_pinned = false;
+      base.pinned_at = null;
+      break;
+    case 'feature':
+      base.is_featured = true;
+      base.featured_at = nowIso;
+      break;
+    case 'unfeature':
+      base.is_featured = false;
+      base.featured_at = null;
+      break;
+    case 'edit':
+      base.edited_content = (params.editedContent || '').trim().slice(0, 2000);
+      base.edited_at = nowIso;
+      break;
+    case 'delete':
+      base.is_deleted = true;
+      base.is_hidden = true;
+      base.deleted_at = nowIso;
+      if (params.imageKeys && params.imageKeys.length > 0) {
+        const delRes = await deleteSupabaseImages(params.imageKeys);
+        imagesDeleted = delRes.deleted;
+      }
+      break;
+  }
+
+  const { data, error } = await admin
+    .from('post_moderation')
+    .upsert(base, { onConflict: 'post_id' })
+    .select('*')
+    .single();
+
+  if (error) {
+    return {
+      ok: false,
+      error: isMissingRelationError(error)
+        ? 'Run supabase/admin_control_center.sql in Supabase SQL Editor first.'
+        : error.message,
+    };
+  }
+
+  return { ok: true, row: data as PostModerationRow, imagesDeleted };
+}
+
+export async function upsertCommentModeration(params: {
+  commentId: string;
+  postId: string;
+  parentCommentId?: string;
+  action: 'hide' | 'restore' | 'delete';
+  moderationNote?: string;
+}): Promise<{ ok: boolean; row?: CommentModerationRow; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: false, error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server.' };
+
+  const { data: existing } = await admin
+    .from('comment_moderation')
+    .select('*')
+    .eq('comment_id', params.commentId)
+    .maybeSingle();
+
+  const payload = {
+    comment_id: params.commentId,
+    post_id: params.postId,
+    parent_comment_id: params.parentCommentId ?? existing?.parent_comment_id ?? '',
+    is_hidden:
+      params.action === 'hide' || params.action === 'delete'
+        ? true
+        : params.action === 'restore'
+          ? false
+          : Boolean(existing?.is_hidden),
+    is_deleted:
+      params.action === 'delete'
+        ? true
+        : params.action === 'restore'
+          ? false
+          : Boolean(existing?.is_deleted),
+    moderation_note: params.moderationNote ?? existing?.moderation_note ?? null,
+    updated_at: new Date().toISOString(),
+  };
+
+  const { data, error } = await admin
+    .from('comment_moderation')
+    .upsert(payload, { onConflict: 'comment_id' })
+    .select('*')
+    .single();
+
+  if (error) {
+    return {
+      ok: false,
+      error: isMissingRelationError(error)
+        ? 'Run supabase/admin_control_center.sql in Supabase SQL Editor first.'
+        : error.message,
+    };
+  }
+  return { ok: true, row: data as CommentModerationRow };
+}
+
+// ---------------------------------------------------------------------------
+// Reports Storage & Moderation Triage (Manual Only - Zero Auto-Punishment)
+// ---------------------------------------------------------------------------
+export interface ModerationReportRow {
+  id: string;
+  target_type: 'post' | 'comment';
+  target_id: string;
+  post_id: string;
+  reason: string;
+  details: string;
+  target_snapshot: string;
+  target_author_alias: string;
+  target_visitor_id: string | null;
+  target_ip_hash: string | null;
+  status: 'pending' | 'reviewed' | 'dismissed' | 'action_taken';
+  moderation_note: string;
+  resolved_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function createModerationReport(params: {
+  id: string;
+  targetType: 'post' | 'comment';
+  targetId: string;
+  postId: string;
+  reason: string;
+  details: string;
+  targetSnapshot?: string;
+  targetAuthorAlias?: string;
+  targetVisitorId?: string | null;
+  targetIpHash?: string | null;
+}): Promise<{ ok: boolean; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: false, error: 'Database unavailable.' };
+
+  const { error } = await admin.from('moderation_reports').upsert(
+    {
+      id: params.id,
+      target_type: params.targetType,
+      target_id: params.targetId,
+      post_id: params.postId,
+      reason: params.reason,
+      details: params.details.slice(0, 500),
+      target_snapshot: (params.targetSnapshot || '').slice(0, 1000),
+      target_author_alias: (params.targetAuthorAlias || 'Anonymous').slice(0, 64),
+      target_visitor_id: params.targetVisitorId || null,
+      target_ip_hash: params.targetIpHash || null,
+      status: 'pending',
+      moderation_note: '',
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
+}
+
+export async function listModerationReports(limit = 200): Promise<{
+  reports: ModerationReportRow[];
+  schemaMissing: boolean;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { reports: [], schemaMissing: true };
+
+  const { data, error } = await admin
+    .from('moderation_reports')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    return { reports: [], schemaMissing: isMissingRelationError(error) };
+  }
+  return { reports: (data || []) as ModerationReportRow[], schemaMissing: false };
+}
+
+export async function updateModerationReportStatus(params: {
+  reportId: string;
+  status: 'pending' | 'reviewed' | 'dismissed' | 'action_taken';
+  moderationNote?: string;
+  adminUsername: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: false, error: 'Supabase admin client unavailable.' };
+
+  const updatePayload: Record<string, unknown> = {
+    status: params.status,
+    resolved_by: params.adminUsername,
+    updated_at: new Date().toISOString(),
+  };
+  if (params.moderationNote !== undefined) {
+    updatePayload.moderation_note = params.moderationNote.trim().slice(0, 500);
+  }
+
+  const { error } = await admin
+    .from('moderation_reports')
+    .update(updatePayload)
+    .eq('id', params.reportId);
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Admin Audit Logs (No Passwords, Secrets, or Raw Private Tokens)
+// ---------------------------------------------------------------------------
+export interface AdminActivityLogRow {
+  id: string;
+  admin_username: string;
+  action_type: string;
+  target_type: string;
+  target_id: string | null;
+  summary: string;
+  details: Record<string, unknown>;
+  ip_hash: string | null;
+  created_at: string;
+}
+
+export async function logAdminAction(params: {
+  adminUsername: string;
+  actionType: string;
+  targetType: string;
+  targetId?: string | null;
+  summary: string;
+  details?: Record<string, unknown>;
+  ipHash?: string | null;
+}): Promise<void> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return;
+  try {
+    const safeDetails: Record<string, unknown> = {};
+    if (params.details) {
+      for (const [k, v] of Object.entries(params.details)) {
+        const lower = k.toLowerCase();
+        if (
+          lower.includes('password') ||
+          lower.includes('secret') ||
+          lower.includes('token') ||
+          lower.includes('key') ||
+          lower.includes('p256dh') ||
+          lower.includes('auth')
+        ) {
+          continue;
+        }
+        safeDetails[k] = v;
+      }
+    }
+    await admin.from('admin_activity_logs').insert({
+      admin_username: params.adminUsername.slice(0, 64),
+      action_type: params.actionType.slice(0, 64),
+      target_type: params.targetType.slice(0, 48),
+      target_id: params.targetId ? params.targetId.slice(0, 128) : null,
+      summary: params.summary.slice(0, 300),
+      details: safeDetails,
+      ip_hash: params.ipHash ? params.ipHash.slice(0, 32) : null,
+    });
+  } catch {
+    // Non-blocking audit logging
+  }
+}
+
+export async function listAdminActivityLogs(limit = 200): Promise<{
+  logs: AdminActivityLogRow[];
+  schemaMissing: boolean;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { logs: [], schemaMissing: true };
+
+  const { data, error } = await admin
+    .from('admin_activity_logs')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    return { logs: [], schemaMissing: isMissingRelationError(error) };
+  }
+  return { logs: (data || []) as AdminActivityLogRow[], schemaMissing: false };
+}
+
+// ---------------------------------------------------------------------------
+// Storage Stats & Safe Export Helpers
+// ---------------------------------------------------------------------------
+export async function getSupabaseStorageUsage(): Promise<{
+  available: boolean;
+  bucketName: string;
+  fileCount: number;
+  totalBytes: number;
+}> {
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    return { available: false, bucketName: SUPABASE_BUCKET, fileCount: 0, totalBytes: 0 };
+  }
+
+  try {
+    let fileCount = 0;
+    let totalBytes = 0;
+
+    const { data: folders, error: rootErr } = await admin.storage
+      .from(SUPABASE_BUCKET)
+      .list('posts', { limit: 100 });
+    if (rootErr || !folders) {
+      return { available: false, bucketName: SUPABASE_BUCKET, fileCount: 0, totalBytes: 0 };
+    }
+
+    for (const item of folders) {
+      if (item.id === null) {
+        // Subfolder e.g. 2026-12
+        const { data: files } = await admin.storage
+          .from(SUPABASE_BUCKET)
+          .list(`posts/${item.name}`, { limit: 500 });
+        if (files) {
+          for (const f of files) {
+            if (f.id !== null) {
+              fileCount += 1;
+              const size = Number((f.metadata as { size?: number } | null)?.size || 0);
+              totalBytes += Number.isFinite(size) ? size : 0;
+            }
+          }
+        }
+      } else {
+        fileCount += 1;
+        const size = Number((item.metadata as { size?: number } | null)?.size || 0);
+        totalBytes += Number.isFinite(size) ? size : 0;
+      }
+    }
+
+    return { available: true, bucketName: SUPABASE_BUCKET, fileCount, totalBytes };
+  } catch {
+    return { available: false, bucketName: SUPABASE_BUCKET, fileCount: 0, totalBytes: 0 };
+  }
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  let str =
+    value === null || value === undefined
+      ? ''
+      : typeof value === 'object'
+        ? JSON.stringify(value)
+        : String(value);
+
+  // Neutralize CSV/Excel formula injection
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+export function convertRecordsToCsv(rows: Array<Record<string, unknown>>): string {
+  if (rows.length === 0) return '';
+  const headers = Object.keys(rows[0]);
+  const lines = [headers.map((h) => sanitizeCsvCell(h)).join(',')];
+  for (const row of rows) {
+    lines.push(headers.map((h) => sanitizeCsvCell(row[h])).join(','));
+  }
+  return lines.join('\r\n');
+}

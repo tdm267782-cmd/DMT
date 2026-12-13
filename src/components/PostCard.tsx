@@ -8,15 +8,19 @@ import {
   Loader2,
   MessageSquare,
   Pencil,
+  Pin,
   Share2,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import type { Post, ReactionType } from '../types';
+import type { ModerationOverlays, ModerationSettings, Post, ReactionType } from '../types';
 import { formatRelativeTime, formatRetentionLabel } from '../lib/identity';
 import {
+  DEFAULT_MODERATION_SETTINGS,
   deleteOwnPost,
   editOwnPost,
+  EMPTY_MODERATION_OVERLAYS,
   ensureVoterId,
   fetchUserReaction,
   getReadableErrorMessage,
@@ -34,10 +38,18 @@ interface PostCardProps {
   voterId: string;
   canManage?: boolean;
   defaultExpandComments?: boolean;
+  settings?: ModerationSettings;
+  moderationOverlays?: ModerationOverlays;
   onTopicClick?: (topic: string) => void;
   onPostUpdated: (updated: Post) => void;
   onPostDeleted?: (postId: string) => void;
-  onReportTarget: (target: { targetType: 'post' | 'comment'; targetId: string; postId: string }) => void;
+  onReportTarget: (target: {
+    targetType: 'post' | 'comment';
+    targetId: string;
+    postId: string;
+    targetSnapshot?: string;
+    targetAuthorAlias?: string;
+  }) => void;
 }
 
 export function PostCard({
@@ -45,6 +57,8 @@ export function PostCard({
   voterId,
   canManage = false,
   defaultExpandComments = false,
+  settings = DEFAULT_MODERATION_SETTINGS,
+  moderationOverlays = EMPTY_MODERATION_OVERLAYS,
   onTopicClick,
   onPostUpdated,
   onPostDeleted,
@@ -86,6 +100,19 @@ export function PostCard({
 
   async function handleReaction(type: ReactionType) {
     if (reacting) return;
+    if (!settings.enableNewVisitorInteractions) {
+      setReactionError('Visitor interactions are temporarily paused by the administrator.');
+      return;
+    }
+    if (type === 'like' && !settings.enableLikes) {
+      setReactionError('Likes are currently disabled by the administrator.');
+      return;
+    }
+    if (type === 'dislike' && !settings.enableDislikes) {
+      setReactionError('Dislikes are currently disabled by the administrator.');
+      return;
+    }
+
     setReacting(true);
     setReactionError(null);
 
@@ -99,7 +126,7 @@ export function PostCard({
       });
 
       setUserReaction(res.nextReaction);
-      if (res.likesDelta > 0) {
+      if (res.likesDelta > 0 && settings.enableNotifications) {
         void triggerInteractionWebPush({ postId: post.id, kind: 'like' });
       }
       const nextLikes = Math.max(0, post.likesCount + res.likesDelta);
@@ -199,6 +226,18 @@ export function PostCard({
               <span className="text-sm font-semibold text-zinc-900 dark:text-[#F5F5F5]">
                 {post.authorAlias}
               </span>
+              {post.isPinned && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                  <Pin className="w-3 h-3" />
+                  Pinned
+                </span>
+              )}
+              {post.isFeatured && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-purple-600 dark:text-purple-400">
+                  <Sparkles className="w-3 h-3" />
+                  Featured
+                </span>
+              )}
               <span aria-hidden="true">·</span>
               <time
                 dateTime={post.createdAt.toISOString()}
@@ -257,17 +296,25 @@ export function PostCard({
             >
               <ExternalLink className="w-4 h-4" />
             </Link>
-            <button
-              type="button"
-              onClick={() =>
-                onReportTarget({ targetType: 'post', targetId: post.id, postId: post.id })
-              }
-              aria-label="Report post"
-              title="Report post"
-              className="p-2 rounded-lg text-zinc-400 hover:text-[#EF4444] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
-            >
-              <Flag className="w-4 h-4" />
-            </button>
+            {settings.enableReporting && (
+              <button
+                type="button"
+                onClick={() =>
+                  onReportTarget({
+                    targetType: 'post',
+                    targetId: post.id,
+                    postId: post.id,
+                    targetSnapshot: post.content || '[Photo post]',
+                    targetAuthorAlias: post.authorAlias,
+                  })
+                }
+                aria-label="Report post"
+                title="Report post"
+                className="p-2 rounded-lg text-zinc-400 hover:text-[#EF4444] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
+              >
+                <Flag className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -423,19 +470,23 @@ export function PostCard({
         {/* Social Interactions Bar */}
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-100 dark:border-white/[0.06]">
           <div className="flex items-center gap-1 sm:gap-2">
-            <HeartLikeButton
-              isLiked={userReaction === 'like'}
-              count={post.likesCount}
-              disabled={reacting}
-              onClick={() => handleReaction('like')}
-            />
+            {settings.enableLikes && (
+              <HeartLikeButton
+                isLiked={userReaction === 'like'}
+                count={post.likesCount}
+                disabled={reacting || !settings.enableNewVisitorInteractions}
+                onClick={() => handleReaction('like')}
+              />
+            )}
 
-            <DislikeFingerButton
-              isDisliked={userReaction === 'dislike'}
-              count={post.dislikesCount}
-              disabled={reacting}
-              onTriggerDislike={() => handleReaction('dislike')}
-            />
+            {settings.enableDislikes && (
+              <DislikeFingerButton
+                isDisliked={userReaction === 'dislike'}
+                count={post.dislikesCount}
+                disabled={reacting || !settings.enableNewVisitorInteractions}
+                onTriggerDislike={() => handleReaction('dislike')}
+              />
+            )}
 
             <button
               type="button"
@@ -476,6 +527,8 @@ export function PostCard({
         <CommentSection
           postId={post.id}
           postExpiresAt={post.expiresAt}
+          settings={settings}
+          moderationOverlays={moderationOverlays}
           onCommentAdded={() =>
             onPostUpdated({
               ...post,
@@ -484,8 +537,14 @@ export function PostCard({
                 post.likesCount * 2 + post.dislikesCount + (post.commentsCount + 1) * 3,
             })
           }
-          onReportComment={(commentId) =>
-            onReportTarget({ targetType: 'comment', targetId: commentId, postId: post.id })
+          onReportComment={(comment) =>
+            onReportTarget({
+              targetType: 'comment',
+              targetId: comment.id,
+              postId: post.id,
+              targetSnapshot: comment.content,
+              targetAuthorAlias: comment.authorAlias,
+            })
           }
         />
       )}

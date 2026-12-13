@@ -4,7 +4,13 @@ import type { ReportReason } from '../types';
 import { submitReport } from '../lib/api';
 
 interface ReportModalProps {
-  target: { targetType: 'post' | 'comment'; targetId: string; postId: string } | null;
+  target: {
+    targetType: 'post' | 'comment';
+    targetId: string;
+    postId: string;
+    targetSnapshot?: string;
+    targetAuthorAlias?: string;
+  } | null;
   onClose: () => void;
 }
 
@@ -38,6 +44,8 @@ export function ReportModal({ target, onClose }: ReportModalProps) {
         postId: target.postId,
         reason,
         details,
+        targetSnapshot: target.targetSnapshot,
+        targetAuthorAlias: target.targetAuthorAlias,
       });
       setSubmitted(true);
       setTimeout(() => {

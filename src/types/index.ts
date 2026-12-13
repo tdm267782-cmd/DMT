@@ -20,6 +20,7 @@ export interface Post {
   editedAt?: Date | null;
   isPinned?: boolean;
   pinnedAt?: Date | null;
+  isFeatured?: boolean;
   content: string;
   images: string[];
   imageKeys: string[];
@@ -46,6 +47,16 @@ export interface CommentItem {
 
 export interface ModerationSettings {
   postingEnabled: boolean;
+  enableTextPosts: boolean;
+  enableImagePosts: boolean;
+  enableComments: boolean;
+  enableReplies: boolean;
+  enableLikes: boolean;
+  enableDislikes: boolean;
+  enableNotifications: boolean;
+  enablePublicFeed: boolean;
+  enableReporting: boolean;
+  enableNewVisitorInteractions: boolean;
   maxPostLength: number;
   maxImagesPerPost: number;
   postRetentionDays: number;
@@ -55,17 +66,50 @@ export interface ModerationSettings {
 export interface SiteConfig {
   maintenanceMode: boolean;
   maintenanceMessage: string;
+  maintenanceEta: string | null;
   siteName: string;
   siteSubtitle: string;
   logoUrl: string;
   communityDescription: string;
+  announcementEnabled: boolean;
   announcementBanner: string;
+  announcementStartAt: string | null;
+  announcementEndAt: string | null;
+  enableTextPosts: boolean;
+  enableImagePosts: boolean;
+  enableComments: boolean;
+  enableReplies: boolean;
+  enableLikes: boolean;
+  enableDislikes: boolean;
+  enableNotifications: boolean;
+  enablePublicFeed: boolean;
+  enableReporting: boolean;
+  enableNewVisitorInteractions: boolean;
   postingEnabled: boolean;
   maxPostLength: number;
   maxImagesPerPost: number;
   postRetentionDays: number;
   guidelines: string[];
   updatedAt: Date | null;
+}
+
+export interface ModerationOverlays {
+  hiddenPostIds: string[];
+  deletedPostIds: string[];
+  pinnedPostIds: string[];
+  featuredPostIds: string[];
+  editedPosts: Record<string, { content: string; editedAt: string | null }>;
+  hiddenCommentIds: string[];
+  deletedCommentIds: string[];
+}
+
+export interface VisitorRestrictionState {
+  restricted: boolean;
+  kicked?: boolean;
+  reason?: string;
+  banType?: 'kick' | 'temporary' | 'permanent';
+  banScope?: string;
+  expiresAt?: string | null;
 }
 
 export interface AdminReportItem {
@@ -75,8 +119,15 @@ export interface AdminReportItem {
   postId: string;
   reason: ReportReason;
   details: string;
+  targetSnapshot?: string;
+  targetAuthorAlias?: string;
+  targetVisitorId?: string | null;
+  targetIpHash?: string | null;
   status: 'pending' | 'reviewed' | 'dismissed' | 'action_taken';
+  moderationNote?: string;
+  resolvedBy?: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface PendingImage {
@@ -108,4 +159,3 @@ export interface AppNotification {
   createdAt: number;
   read: boolean;
 }
-

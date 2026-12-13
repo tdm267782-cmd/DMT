@@ -1,3 +1,4 @@
+import { getAuthorKeyHash } from './identity';
 import type { AppNotification, NotificationPreferences } from '../types';
 
 const PREFS_STORAGE_KEY = 'dm_notif_prefs_v1';
@@ -387,12 +388,14 @@ export async function subscribeBrowserToWebPush(params: {
       });
     }
 
+    const resolvedAuthorHash = params.authorKeyHash || (await getAuthorKeyHash().catch(() => ''));
+
     const res = await fetch('/api/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         subscription: sub.toJSON(),
-        authorKeyHash: params.authorKeyHash || undefined,
+        authorKeyHash: resolvedAuthorHash || undefined,
         prefs: {
           newPosts: params.prefs.newPosts,
           likesOnMyPosts: params.prefs.likesOnMyPosts,
@@ -433,12 +436,13 @@ export async function syncWebPushPreferences(params: {
     const reg = await navigator.serviceWorker.getRegistration('/');
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     if (!sub) return;
+    const resolvedAuthorHash = params.authorKeyHash || (await getAuthorKeyHash().catch(() => ''));
     await fetch('/api/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         subscription: sub.toJSON(),
-        authorKeyHash: params.authorKeyHash || undefined,
+        authorKeyHash: resolvedAuthorHash || undefined,
         prefs: {
           newPosts: params.prefs.newPosts,
           likesOnMyPosts: params.prefs.likesOnMyPosts,

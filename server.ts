@@ -12,6 +12,13 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = createApiApp();
 
+  app.use('/sw.js', (_req, res, next) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    next();
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

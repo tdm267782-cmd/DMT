@@ -32,11 +32,19 @@ export function PostComposer({
   const [cooldownUntil, setCooldownUntil] = useState<number>(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const maxImages = Math.min(MAX_IMAGES_PER_POST, settings.maxImagesPerPost);
+  const canSubmitAny = settings.postingEnabled && settings.enableNewVisitorInteractions;
+  const maxImages = settings.enableImagePosts
+    ? Math.min(MAX_IMAGES_PER_POST, settings.maxImagesPerPost)
+    : 0;
   const maxLen = settings.maxPostLength || 2000;
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     setErrorMsg(null);
+    if (!canSubmitAny || !settings.enableImagePosts || maxImages === 0) {
+      setErrorMsg('Image uploads are currently disabled by the administrator.');
+      e.target.value = '';
+      return;
+    }
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
@@ -82,13 +90,28 @@ export function PostComposer({
     setErrorMsg(null);
 
     if (!settings.postingEnabled) {
-      setErrorMsg('New posts are temporarily paused.');
+      setErrorMsg('New posts are temporarily paused by the administrator.');
+      return;
+    }
+
+    if (!settings.enableNewVisitorInteractions) {
+      setErrorMsg('New visitor submissions are temporarily paused by the administrator.');
       return;
     }
 
     const trimmed = content.trim();
     if (!trimmed && pendingImages.length === 0) {
       setErrorMsg('Write a thought or attach at least one image before publishing.');
+      return;
+    }
+
+    if (pendingImages.length === 0 && !settings.enableTextPosts) {
+      setErrorMsg('Text-only posts are currently disabled. Attach an image to post.');
+      return;
+    }
+
+    if (pendingImages.length > 0 && !settings.enableImagePosts) {
+      setErrorMsg('Image posts are currently disabled by the administrator.');
       return;
     }
 
@@ -136,7 +159,9 @@ export function PostComposer({
       setPendingImages([]);
       setContent('');
       setCooldownUntil(Date.now() + 20_000);
-      void triggerNewPostWebPush(created.id);
+      if (settings.enableNotifications) {
+        void triggerNewPostWebPush(created.id);
+      }
       onPostCreated(created);
     } catch (err) {
       setErrorMsg(getReadableErrorMessage(err, 'Unable to publish post.'));
@@ -197,11 +222,15 @@ export function PostComposer({
           value={content}
           onChange={(e) => setContent(e.target.value)}
           placeholder={
-            settings.postingEnabled
-              ? 'Speak into the dark. Add #topics to tag your post...'
-              : 'New posting has been temporarily paused by the administrator.'
+            !settings.postingEnabled
+              ? 'New posting has been temporarily paused by the administrator.'
+              : !settings.enableNewVisitorInteractions
+                ? 'New visitor submissions are temporarily paused by the administrator.'
+                : !settings.enableTextPosts
+                  ? 'Text-only posts are disabled — add an image below to publish...'
+                  : 'Speak into the dark. Add #topics to tag your post...'
           }
-          disabled={!settings.postingEnabled || isSubmitting}
+          disabled={!canSubmitAny || isSubmitting}
           rows={3}
           maxLength={maxLen}
           className="w-full resize-y min-h-[88px] max-h-[260px] rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-[#F5F5F5] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#B91C1C] dark:focus:border-[#EF4444] transition-colors"
@@ -255,7 +284,7 @@ export function PostComposer({
               onChange={handleFileSelect}
               className="hidden"
             />
-            {maxImages > 0 && (
+            {settings.enableImagePosts && maxImages > 0 && (
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -263,7 +292,7 @@ export function PostComposer({
                   isCompressing ||
                   isSubmitting ||
                   pendingImages.length >= maxImages ||
-                  !settings.postingEnabled
+                  !canSubmitAny
                 }
                 className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-[#202020] hover:bg-zinc-200 dark:hover:bg-[#2A2A2A] disabled:opacity-50 text-xs font-medium text-zinc-800 dark:text-[#F5F5F5] transition-colors whitespace-nowrap shrink-0"
               >
@@ -289,8 +318,9 @@ export function PostComposer({
             disabled={
               isSubmitting ||
               isCompressing ||
-              !settings.postingEnabled ||
-              (content.trim().length === 0 && pendingImages.length === 0)
+              !canSubmitAny ||
+              (content.trim().length === 0 && pendingImages.length === 0) ||
+              (pendingImages.length === 0 && !settings.enableTextPosts)
             }
             className="inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[40px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-45 text-white text-sm font-semibold shadow-sm shadow-[#B91C1C]/30 transition-all whitespace-nowrap shrink-0"
           >
@@ -309,9 +339,12 @@ export function PostComposer({
         </div>
 
         <p className="text-[11px] text-zinc-500 dark:text-zinc-500 leading-relaxed pt-0.5">
-          {pendingImages.length > 0
-            ? `No registration required · Posts with images expire automatically after ${settings.postRetentionDays} days · Subject to rate limits and moderation.`
-            : 'No registration required · Text-only posts remain permanently · Subject to rate limits and moderation.'}
+          {!settings.enableImagePosts
+            ? 'No registration required · Image uploads disabled by admin · Text-only posts remain permanently.'
+            : pendingImages.length > 0
+              ? `No registration required · Posts with images expire automatically after ${settings.postRetentionDays} days · Subject to rate limits and moderation.`
+              : 'No registration required · Text-only posts remain permanently · Subject to rate limits and moderation.'}
+          {!storageConfigured && settings.enableImagePosts ? '' : ''}
         </p>
       </form>
     </section>
