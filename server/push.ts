@@ -188,11 +188,13 @@ export function validatePushSubscribeBody(
 
 function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
   if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
   return (
     error.code === '42P01' ||
     error.code === 'PGRST205' ||
-    String(error.message || '').includes('push_subscriptions') ||
-    String(error.message || '').includes('push_dispatches')
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('schema cache')
   );
 }
 
@@ -935,7 +937,14 @@ export async function getPushDiagnostics() {
   const schemaReady =
     !isMissingTableError(subsErr) &&
     !extendedColsMissing &&
-    !isMissingRelationError(logsErr);
+    !isMissingRelationError(logsErr) &&
+    !subsErr &&
+    !logsErr;
+
+  const dbError =
+    (subsErr && !isMissingTableError(subsErr) && !extendedColsMissing ? subsErr.message : null) ||
+    (logsErr && !isMissingRelationError(logsErr) ? logsErr.message : null) ||
+    null;
 
   const activeSubscribers = subs.filter((s) => s.is_active !== false).length;
   const invalidSubscribers = subs.filter((s) => s.is_active === false).length;
@@ -947,6 +956,7 @@ export async function getPushDiagnostics() {
     vapidSubject: vapid.subject,
     storageReady,
     schemaReady,
+    dbError,
     totalSubscribers: subs.length,
     activeSubscribers,
     invalidSubscribers,

@@ -159,7 +159,22 @@ CREATE INDEX IF NOT EXISTS idx_moderation_reports_status_created
 ALTER TABLE public.moderation_reports ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.moderation_reports FROM anon, authenticated;
 
--- 7. Extend Existing Web Push Subscriptions Table Non-Destructively
+-- 7. Push Subscriptions Table (Created if missing, then extended non-destructively)
+CREATE TABLE IF NOT EXISTS public.push_subscriptions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  endpoint text NOT NULL UNIQUE,
+  endpoint_hash text NOT NULL UNIQUE,
+  p256dh text NOT NULL,
+  auth text NOT NULL,
+  notify_new_posts boolean NOT NULL DEFAULT true,
+  notify_likes boolean NOT NULL DEFAULT true,
+  notify_comments boolean NOT NULL DEFAULT true,
+  author_key_hash text,
+  user_agent text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 ALTER TABLE public.push_subscriptions
   ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true,
   ADD COLUMN IF NOT EXISTS fail_count integer NOT NULL DEFAULT 0,
@@ -169,9 +184,28 @@ ALTER TABLE public.push_subscriptions
   ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now(),
   ADD COLUMN IF NOT EXISTS unsubscribed_at timestamptz;
 
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_new_posts
+  ON public.push_subscriptions (notify_new_posts)
+  WHERE notify_new_posts = true;
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_author_hash
+  ON public.push_subscriptions (author_key_hash)
+  WHERE author_key_hash IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_active
   ON public.push_subscriptions (is_active)
   WHERE is_active = true;
+
+ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.push_subscriptions FROM anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS public.push_dispatches (
+  event_key text PRIMARY KEY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.push_dispatches ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.push_dispatches FROM anon, authenticated;
 
 -- 8. Push Delivery Attempts & Diagnostics Logs
 CREATE TABLE IF NOT EXISTS public.push_delivery_logs (
@@ -212,3 +246,21 @@ CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created
 
 ALTER TABLE public.admin_activity_logs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.admin_activity_logs FROM anon, authenticated;
+
+-- Ensure server-side service_role can always read/write all Admin Control Center tables
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON TABLE
+  public.site_controls,
+  public.visitor_sessions,
+  public.visitor_bans,
+  public.post_moderation,
+  public.comment_moderation,
+  public.moderation_reports,
+  public.push_subscriptions,
+  public.push_dispatches,
+  public.push_delivery_logs,
+  public.admin_activity_logs
+TO service_role;
+
+-- Immediately refresh PostgREST schema cache so API endpoints see new tables & columns right away
+NOTIFY pgrst, 'reload schema';

@@ -14,6 +14,38 @@ export function getSupabaseServiceClient(): SupabaseClient | null {
   });
 }
 
+export function getSupabaseProjectHost(): string | null {
+  const url = getSupabaseUrl();
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
+
+export function detectWrongSupabaseKeyType(rawKey?: string): string | null {
+  const key = stripQuotes(rawKey ?? (process.env.SUPABASE_SERVICE_ROLE_KEY || ''));
+  if (!key) return null;
+  if (key.startsWith('sb_publishable_')) {
+    return 'SUPABASE_SERVICE_ROLE_KEY is set to a publishable/anon key (sb_publishable_...). Replace it with the secret/service_role key from Supabase Project Settings -> API.';
+  }
+  const parts = key.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        role?: string;
+      };
+      if (payload.role === 'anon' || payload.role === 'authenticated') {
+        return `SUPABASE_SERVICE_ROLE_KEY is a "${payload.role}" JWT key instead of the "service_role" key. Replace it with the service_role key from Supabase Project Settings -> API.`;
+      }
+    } catch {
+      // non-JWT or opaque key
+    }
+  }
+  return null;
+}
+
 export function isMissingRelationError(
   err: { code?: string; message?: string } | null | undefined
 ): boolean {
@@ -22,10 +54,127 @@ export function isMissingRelationError(
   return (
     err.code === '42P01' ||
     err.code === 'PGRST205' ||
+    err.code === 'PGRST204' ||
     err.code === '42703' ||
     msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
     msg.includes('schema cache')
   );
+}
+
+export interface SupabaseSchemaProbe {
+  dbConfigured: boolean;
+  dbConnected: boolean;
+  schemaReady: boolean;
+  supabaseProjectHost: string | null;
+  keyTypeWarning: string | null;
+  dbError: string | null;
+  missingTables: string[];
+}
+
+export async function probeAdminSupabaseSchema(): Promise<SupabaseSchemaProbe> {
+  const url = getSupabaseUrl();
+  const key = stripQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
+  const host = getSupabaseProjectHost();
+  const keyTypeWarning = detectWrongSupabaseKeyType(key);
+
+  if (!url || !key) {
+    const missingVars = [
+      !url ? 'VITE_SUPABASE_URL (or SUPABASE_URL)' : null,
+      !key ? 'SUPABASE_SERVICE_ROLE_KEY' : null,
+    ].filter(Boolean);
+    return {
+      dbConfigured: false,
+      dbConnected: false,
+      schemaReady: false,
+      supabaseProjectHost: host,
+      keyTypeWarning,
+      dbError: `Missing server environment variable(s): ${missingVars.join(', ')}.`,
+      missingTables: [],
+    };
+  }
+
+  if (keyTypeWarning) {
+    return {
+      dbConfigured: true,
+      dbConnected: false,
+      schemaReady: false,
+      supabaseProjectHost: host,
+      keyTypeWarning,
+      dbError: keyTypeWarning,
+      missingTables: [],
+    };
+  }
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    return {
+      dbConfigured: false,
+      dbConnected: false,
+      schemaReady: false,
+      supabaseProjectHost: host,
+      keyTypeWarning: null,
+      dbError: 'Unable to initialize Supabase admin client.',
+      missingTables: [],
+    };
+  }
+
+  const checks: Array<{ name: string; run: () => Promise<{ error: { code?: string; message?: string } | null }> }> = [
+    { name: 'site_controls', run: async () => await admin.from('site_controls').select('id').limit(1) },
+    { name: 'visitor_sessions', run: async () => await admin.from('visitor_sessions').select('visitor_id').limit(1) },
+    { name: 'visitor_bans', run: async () => await admin.from('visitor_bans').select('id').limit(1) },
+    { name: 'post_moderation', run: async () => await admin.from('post_moderation').select('post_id').limit(1) },
+    { name: 'comment_moderation', run: async () => await admin.from('comment_moderation').select('comment_id').limit(1) },
+    { name: 'moderation_reports', run: async () => await admin.from('moderation_reports').select('id').limit(1) },
+    {
+      name: 'push_subscriptions',
+      run: async () => await admin.from('push_subscriptions').select('id, is_active').limit(1),
+    },
+    { name: 'push_dispatches', run: async () => await admin.from('push_dispatches').select('event_key').limit(1) },
+    { name: 'push_delivery_logs', run: async () => await admin.from('push_delivery_logs').select('id').limit(1) },
+    { name: 'admin_activity_logs', run: async () => await admin.from('admin_activity_logs').select('id').limit(1) },
+  ];
+
+  const missingTables: string[] = [];
+  let firstFatalError: string | null = null;
+  let anyConnected = false;
+
+  const results = await Promise.all(
+    checks.map(async (c) => {
+      try {
+        const res = await c.run();
+        return { name: c.name, error: res.error };
+      } catch (err) {
+        return {
+          name: c.name,
+          error: { message: err instanceof Error ? err.message : 'Network error connecting to Supabase.' },
+        };
+      }
+    })
+  );
+
+  for (const r of results) {
+    if (!r.error) {
+      anyConnected = true;
+      continue;
+    }
+    if (isMissingRelationError(r.error)) {
+      anyConnected = true;
+      missingTables.push(r.name);
+    } else if (!firstFatalError) {
+      firstFatalError = r.error.message || 'Supabase query failed.';
+    }
+  }
+
+  return {
+    dbConfigured: true,
+    dbConnected: anyConnected && !firstFatalError,
+    schemaReady: anyConnected && !firstFatalError && missingTables.length === 0,
+    supabaseProjectHost: host,
+    keyTypeWarning: null,
+    dbError: firstFatalError,
+    missingTables,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -178,12 +327,22 @@ export async function getSiteControls(): Promise<{
   dbConfigured: boolean;
   dbError?: string;
 }> {
+  const keyWarning = detectWrongSupabaseKeyType();
   const admin = getSupabaseServiceClient();
   if (!admin) {
     return {
       controls: { ...DEFAULT_SITE_CONTROLS },
       schemaReady: false,
       dbConfigured: false,
+      dbError: 'SUPABASE_SERVICE_ROLE_KEY or VITE_SUPABASE_URL is missing on the server.',
+    };
+  }
+  if (keyWarning) {
+    return {
+      controls: { ...DEFAULT_SITE_CONTROLS },
+      schemaReady: false,
+      dbConfigured: true,
+      dbError: keyWarning,
     };
   }
 
@@ -211,7 +370,17 @@ export async function getSiteControls(): Promise<{
     }
 
     if (!data) {
-      await admin.from('site_controls').upsert({ id: 'default' }, { onConflict: 'id' });
+      const { error: seedErr } = await admin
+        .from('site_controls')
+        .upsert({ id: 'default' }, { onConflict: 'id' });
+      if (seedErr) {
+        return {
+          controls: { ...DEFAULT_SITE_CONTROLS },
+          schemaReady: false,
+          dbConfigured: true,
+          dbError: isMissingRelationError(seedErr) ? undefined : seedErr.message,
+        };
+      }
       return {
         controls: { ...DEFAULT_SITE_CONTROLS },
         schemaReady: true,
@@ -663,9 +832,11 @@ export async function checkVisitorRestriction(params: {
 export async function listVisitorSessions(limit = 200): Promise<{
   visitors: VisitorSessionRow[];
   schemaMissing: boolean;
+  dbConfigured: boolean;
+  dbError?: string;
 }> {
   const admin = getSupabaseServiceClient();
-  if (!admin) return { visitors: [], schemaMissing: true };
+  if (!admin) return { visitors: [], schemaMissing: false, dbConfigured: false, dbError: 'SUPABASE_SERVICE_ROLE_KEY is missing on the server.' };
 
   const { data, error } = await admin
     .from('visitor_sessions')
@@ -674,17 +845,25 @@ export async function listVisitorSessions(limit = 200): Promise<{
     .limit(limit);
 
   if (error) {
-    return { visitors: [], schemaMissing: isMissingRelationError(error) };
+    const missing = isMissingRelationError(error);
+    return {
+      visitors: [],
+      schemaMissing: missing,
+      dbConfigured: true,
+      dbError: missing ? undefined : error.message,
+    };
   }
-  return { visitors: (data || []) as VisitorSessionRow[], schemaMissing: false };
+  return { visitors: (data || []) as VisitorSessionRow[], schemaMissing: false, dbConfigured: true };
 }
 
 export async function listVisitorBans(limit = 300): Promise<{
   bans: VisitorBanRow[];
   schemaMissing: boolean;
+  dbConfigured: boolean;
+  dbError?: string;
 }> {
   const admin = getSupabaseServiceClient();
-  if (!admin) return { bans: [], schemaMissing: true };
+  if (!admin) return { bans: [], schemaMissing: false, dbConfigured: false, dbError: 'SUPABASE_SERVICE_ROLE_KEY is missing on the server.' };
 
   const { data, error } = await admin
     .from('visitor_bans')
@@ -693,7 +872,13 @@ export async function listVisitorBans(limit = 300): Promise<{
     .limit(limit);
 
   if (error) {
-    return { bans: [], schemaMissing: isMissingRelationError(error) };
+    const missing = isMissingRelationError(error);
+    return {
+      bans: [],
+      schemaMissing: missing,
+      dbConfigured: true,
+      dbError: missing ? undefined : error.message,
+    };
   }
 
   // Mark any expired temporary bans inactive accurately on read
@@ -717,7 +902,7 @@ export async function listVisitorBans(limit = 300): Promise<{
     }
   }
 
-  return { bans: rows, schemaMissing: false };
+  return { bans: rows, schemaMissing: false, dbConfigured: true };
 }
 
 export async function createVisitorBanOrKick(params: {
@@ -1132,9 +1317,11 @@ export async function createModerationReport(params: {
 export async function listModerationReports(limit = 200): Promise<{
   reports: ModerationReportRow[];
   schemaMissing: boolean;
+  dbConfigured: boolean;
+  dbError?: string;
 }> {
   const admin = getSupabaseServiceClient();
-  if (!admin) return { reports: [], schemaMissing: true };
+  if (!admin) return { reports: [], schemaMissing: false, dbConfigured: false, dbError: 'SUPABASE_SERVICE_ROLE_KEY is missing on the server.' };
 
   const { data, error } = await admin
     .from('moderation_reports')
@@ -1143,9 +1330,15 @@ export async function listModerationReports(limit = 200): Promise<{
     .limit(limit);
 
   if (error) {
-    return { reports: [], schemaMissing: isMissingRelationError(error) };
+    const missing = isMissingRelationError(error);
+    return {
+      reports: [],
+      schemaMissing: missing,
+      dbConfigured: true,
+      dbError: missing ? undefined : error.message,
+    };
   }
-  return { reports: (data || []) as ModerationReportRow[], schemaMissing: false };
+  return { reports: (data || []) as ModerationReportRow[], schemaMissing: false, dbConfigured: true };
 }
 
 export async function updateModerationReportStatus(params: {
@@ -1238,9 +1431,11 @@ export async function logAdminAction(params: {
 export async function listAdminActivityLogs(limit = 200): Promise<{
   logs: AdminActivityLogRow[];
   schemaMissing: boolean;
+  dbConfigured: boolean;
+  dbError?: string;
 }> {
   const admin = getSupabaseServiceClient();
-  if (!admin) return { logs: [], schemaMissing: true };
+  if (!admin) return { logs: [], schemaMissing: false, dbConfigured: false, dbError: 'SUPABASE_SERVICE_ROLE_KEY is missing on the server.' };
 
   const { data, error } = await admin
     .from('admin_activity_logs')
@@ -1249,9 +1444,15 @@ export async function listAdminActivityLogs(limit = 200): Promise<{
     .limit(limit);
 
   if (error) {
-    return { logs: [], schemaMissing: isMissingRelationError(error) };
+    const missing = isMissingRelationError(error);
+    return {
+      logs: [],
+      schemaMissing: missing,
+      dbConfigured: true,
+      dbError: missing ? undefined : error.message,
+    };
   }
-  return { logs: (data || []) as AdminActivityLogRow[], schemaMissing: false };
+  return { logs: (data || []) as AdminActivityLogRow[], schemaMissing: false, dbConfigured: true };
 }
 
 // ---------------------------------------------------------------------------

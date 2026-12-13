@@ -81,6 +81,7 @@ import {
   listVisitorBans,
   listVisitorSessions,
   logAdminAction,
+  probeAdminSupabaseSchema,
   recordVisitorHeartbeat,
   sanitizeControlsPatch,
   saveSiteControls,
@@ -1223,6 +1224,7 @@ export async function handleApiRequest(
           controlsRes,
           logsRes,
           visitorSessionsRes,
+          schemaProbe,
         ] = await Promise.all([
           listFirestorePostsRest(),
           getPostModerationMap(),
@@ -1233,6 +1235,7 @@ export async function handleApiRequest(
           getSiteControls(),
           listAdminActivityLogs(25),
           listVisitorSessions(200),
+          probeAdminSupabaseSchema(),
         ]);
 
         const nowMs = Date.now();
@@ -1288,7 +1291,7 @@ export async function handleApiRequest(
 
         sendJson(res, 200, {
           ok: true,
-          schemaReady: controlsRes.schemaReady && !bansRes.schemaMissing,
+          schemaReady: schemaProbe.schemaReady,
           stats: {
             totalPosts: activePosts.length,
             totalPostsAllRecords: mergedPosts.length,
@@ -1319,10 +1322,16 @@ export async function handleApiRequest(
           recentReports: reports.slice(0, 5),
           recentLogs: logsRes.logs.slice(0, 12),
           diagnostics: {
-            supabaseServiceConfigured: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() && getSupabaseUrl()),
+            supabaseServiceConfigured: schemaProbe.dbConfigured && schemaProbe.dbConnected,
+            dbConfigured: schemaProbe.dbConfigured,
+            dbConnected: schemaProbe.dbConnected,
+            dbError: schemaProbe.dbError,
+            keyTypeWarning: schemaProbe.keyTypeWarning,
+            supabaseProjectHost: schemaProbe.supabaseProjectHost,
+            missingTables: schemaProbe.missingTables,
             vapidConfigured: getVapidConfig().configured,
             adminEnvConfigured: getAdminEnvCredentials().configured,
-            schemaReady: controlsRes.schemaReady && !bansRes.schemaMissing && pushDiag.schemaReady,
+            schemaReady: schemaProbe.schemaReady,
           },
         });
         return;
@@ -2074,9 +2083,10 @@ export async function handleApiRequest(
       // 12 & 13. Data Management, Storage Diagnostics & Settings Readiness
       // -----------------------------------------------------------------------
       if (route === '/api/admin/storage' && method === 'GET') {
-        const [storage, pushDiag] = await Promise.all([
+        const [storage, pushDiag, schemaProbe] = await Promise.all([
           getSupabaseStorageUsage(),
           getPushDiagnostics(),
+          probeAdminSupabaseSchema(),
         ]);
         sendJson(res, 200, {
           ok: true,
@@ -2085,11 +2095,15 @@ export async function handleApiRequest(
           diagnostics: {
             adminEnvConfigured: getAdminEnvCredentials().configured,
             adminUsername: adminUser,
-            supabaseServiceConfigured: Boolean(
-              process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() && getSupabaseUrl()
-            ),
+            supabaseServiceConfigured: schemaProbe.dbConfigured && schemaProbe.dbConnected,
+            dbConfigured: schemaProbe.dbConfigured,
+            dbConnected: schemaProbe.dbConnected,
+            dbError: schemaProbe.dbError,
+            keyTypeWarning: schemaProbe.keyTypeWarning,
+            supabaseProjectHost: schemaProbe.supabaseProjectHost,
+            missingTables: schemaProbe.missingTables,
             vapidConfigured: pushDiag.vapidConfigured,
-            schemaReady: pushDiag.schemaReady,
+            schemaReady: schemaProbe.schemaReady,
             inactivityTimeoutMinutes: Math.round(ADMIN_INACTIVITY_MS / 60000),
             maxSessionHours: Math.round(ADMIN_SESSION_MAX_MS / 3600000),
           },

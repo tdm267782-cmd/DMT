@@ -28,10 +28,12 @@ import {
 export function AdminLogsPanel({
   logs,
   schemaMissing,
+  dbError,
   loading,
 }: {
   logs: AdminAuditLogRecord[];
   schemaMissing: boolean;
+  dbError?: string | null;
   loading: boolean;
 }) {
   const [search, setSearch] = useState('');
@@ -61,10 +63,16 @@ export function AdminLogsPanel({
 
   return (
     <div className="space-y-4">
-      {schemaMissing && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
-          Audit logs require running <code className="font-mono">supabase/admin_control_center.sql</code>.
+      {dbError ? (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
+          Supabase admin error: {dbError}
         </div>
+      ) : (
+        schemaMissing && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+            Audit logs require running <code className="font-mono">supabase/admin_control_center.sql</code>.
+          </div>
+        )
       )}
 
       <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center gap-3">
@@ -303,6 +311,7 @@ export function AdminSettingsPanel({
 }) {
   const diag = storageDiag?.diagnostics;
 
+  const missingList = diag?.missingTables?.length ? diag.missingTables.join(', ') : '';
   const checks = [
     {
       label: 'ADMIN_USERNAME & ADMIN_PASSWORD',
@@ -315,22 +324,28 @@ export function AdminSettingsPanel({
       label: 'SUPABASE_SERVICE_ROLE_KEY',
       ok: Boolean(diag?.supabaseServiceConfigured),
       detail: diag?.supabaseServiceConfigured
-        ? 'Server-side Supabase administrative access ready.'
-        : 'Missing SUPABASE_SERVICE_ROLE_KEY.',
+        ? `Connected to ${diag?.supabaseProjectHost || 'Supabase'} with server admin privileges.`
+        : diag?.keyTypeWarning ||
+          diag?.dbError ||
+          'Missing or invalid SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_URL in Vercel Environment Variables.',
     },
     {
       label: 'Web Push VAPID Keys',
       ok: Boolean(diag?.vapidConfigured),
       detail: diag?.vapidConfigured
         ? 'VAPID public & private keys configured on server.'
-        : 'Set VITE_VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.',
+        : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.',
     },
     {
       label: 'Admin Control Center SQL Migration',
       ok: Boolean(diag?.schemaReady),
       detail: diag?.schemaReady
-        ? 'All control, moderation, ban, report, push log, and audit tables ready.'
-        : 'Run supabase/admin_control_center.sql in your Supabase SQL Editor.',
+        ? 'All 10 control, moderation, ban, report, push, and audit tables verified.'
+        : !diag?.supabaseServiceConfigured
+          ? 'Fix SUPABASE_SERVICE_ROLE_KEY connection above first so the server can verify your tables.'
+          : missingList
+            ? `Missing / stale schema cache on ${diag?.supabaseProjectHost || 'Supabase'}: ${missingList}. Run updated supabase/admin_control_center.sql in SQL Editor.`
+            : 'Run supabase/admin_control_center.sql in your Supabase SQL Editor.',
     },
   ];
 

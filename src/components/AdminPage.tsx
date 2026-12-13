@@ -117,8 +117,10 @@ export function AdminPage(_props: AdminPageProps) {
   const [comments, setComments] = useState<AdminCommentRecord[]>([]);
   const [visitors, setVisitors] = useState<AdminVisitorRecord[]>([]);
   const [visitorsSchemaMissing, setVisitorsSchemaMissing] = useState(false);
+  const [visitorsDbError, setVisitorsDbError] = useState<string | null>(null);
   const [bans, setBans] = useState<AdminBanRecord[]>([]);
   const [bansSchemaMissing, setBansSchemaMissing] = useState(false);
+  const [bansDbError, setBansDbError] = useState<string | null>(null);
   const [reports, setReports] = useState<AdminReportItem[]>([]);
   const [analytics, setAnalytics] = useState<AdminAnalyticsResponse | null>(null);
   const [analyticsDays, setAnalyticsDays] = useState(30);
@@ -127,8 +129,10 @@ export function AdminPage(_props: AdminPageProps) {
     (Omit<SiteConfig, 'updatedAt'> & { updatedAt: string | null }) | null
   >(null);
   const [controlsSchemaReady, setControlsSchemaReady] = useState(true);
+  const [controlsDbError, setControlsDbError] = useState<string | null>(null);
   const [logs, setLogs] = useState<AdminAuditLogRecord[]>([]);
   const [logsSchemaMissing, setLogsSchemaMissing] = useState(false);
+  const [logsDbError, setLogsDbError] = useState<string | null>(null);
   const [storageDiag, setStorageDiag] = useState<AdminStorageDiagnostics | null>(null);
 
   const [toasts, setToasts] = useState<AdminToast[]>([]);
@@ -177,12 +181,14 @@ export function AdminPage(_props: AdminPageProps) {
             const res = await fetchAdminVisitors();
             setVisitors(res.visitors);
             setVisitorsSchemaMissing(res.schemaMissing);
+            setVisitorsDbError(res.dbError || null);
             break;
           }
           case 'bans': {
             const res = await fetchAdminBans();
             setBans(res.bans);
             setBansSchemaMissing(res.schemaMissing);
+            setBansDbError(res.dbError || null);
             break;
           }
           case 'reports': {
@@ -206,12 +212,14 @@ export function AdminPage(_props: AdminPageProps) {
             const res = await fetchAdminControls();
             setControls(res.controls);
             setControlsSchemaReady(res.schemaReady);
+            setControlsDbError(res.dbError || (!res.dbConfigured ? 'SUPABASE_SERVICE_ROLE_KEY is missing on the server.' : null));
             break;
           }
           case 'logs': {
             const res = await fetchAdminLogs();
             setLogs(res.logs);
             setLogsSchemaMissing(res.schemaMissing);
+            setLogsDbError(res.dbError || null);
             break;
           }
           case 'data':
@@ -660,6 +668,7 @@ export function AdminPage(_props: AdminPageProps) {
             <AdminVisitorsManager
               visitors={visitors}
               schemaMissing={visitorsSchemaMissing}
+              dbError={visitorsDbError}
               loading={loadingSection}
               onReload={() => loadSectionData('visitors')}
               onToast={addToast}
@@ -671,6 +680,7 @@ export function AdminPage(_props: AdminPageProps) {
             <AdminBansManager
               bans={bans}
               schemaMissing={bansSchemaMissing}
+              dbError={bansDbError}
               loading={loadingSection}
               onReload={() => loadSectionData('bans')}
               onToast={addToast}
@@ -714,6 +724,7 @@ export function AdminPage(_props: AdminPageProps) {
             <AdminWebsiteControls
               controls={controls}
               schemaReady={controlsSchemaReady}
+              dbError={controlsDbError}
               loading={loadingSection}
               onSaved={() => loadSectionData('controls')}
               onToast={addToast}
@@ -734,6 +745,7 @@ export function AdminPage(_props: AdminPageProps) {
             <AdminLogsPanel
               logs={logs}
               schemaMissing={logsSchemaMissing}
+              dbError={logsDbError}
               loading={loadingSection}
             />
           )}

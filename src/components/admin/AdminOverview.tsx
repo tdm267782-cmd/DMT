@@ -77,6 +77,17 @@ export function AdminOverview({
     { label: 'Tracked Visitors', value: stats.totalTrackedVisitors, sub: `${stats.activeVisitorsNow} active now`, icon: Users, accent: 'text-blue-400', target: 'visitors' as const },
   ];
 
+  const hasConnectionIssue =
+    diagnostics.dbConfigured === false ||
+    Boolean(diagnostics.keyTypeWarning) ||
+    Boolean(diagnostics.dbError) ||
+    !diagnostics.supabaseServiceConfigured;
+
+  const missingTablesText =
+    diagnostics.missingTables && diagnostics.missingTables.length > 0
+      ? diagnostics.missingTables.join(', ')
+      : '';
+
   const statusItems = [
     {
       label: 'Site Availability',
@@ -99,9 +110,15 @@ export function AdminOverview({
       ok: siteStatus.enableNotifications,
     },
     {
-      label: 'Supabase Schema',
-      value: diagnostics.schemaReady ? 'Ready' : 'Migration Required',
-      ok: diagnostics.schemaReady,
+      label: 'Supabase Admin',
+      value: hasConnectionIssue
+        ? diagnostics.dbConfigured === false
+          ? 'Key Missing'
+          : 'Auth / Key Error'
+        : diagnostics.schemaReady
+          ? 'Ready'
+          : 'Migration Required',
+      ok: !hasConnectionIssue && diagnostics.schemaReady,
     },
     {
       label: 'VAPID Keys',
@@ -112,24 +129,65 @@ export function AdminOverview({
 
   return (
     <div className="space-y-6">
-      {!data.schemaReady && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
-          <div className="flex items-start gap-2.5">
-            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <span>
-              Supabase Admin Control Center SQL tables are not yet initialized. Run{' '}
-              <code className="font-mono text-amber-100">supabase/admin_control_center.sql</code> in
-              Supabase SQL Editor to enable persistent controls, bans, reports, and push logs.
-            </span>
+      {hasConnectionIssue ? (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-rose-100">
+                Supabase server admin connection failed
+                {diagnostics.supabaseProjectHost
+                  ? ` (${diagnostics.supabaseProjectHost})`
+                  : ''}
+              </div>
+              <div>
+                {diagnostics.keyTypeWarning ||
+                  diagnostics.dbError ||
+                  'Set SUPABASE_SERVICE_ROLE_KEY and VITE_SUPABASE_URL in Vercel Environment Variables and redeploy.'}
+              </div>
+            </div>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('settings')}
-            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold whitespace-nowrap"
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 font-semibold whitespace-nowrap"
           >
-            View Setup Checklist
+            Inspect Settings
           </button>
         </div>
+      ) : (
+        !data.schemaReady && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <span>
+                  Connected to{' '}
+                  <code className="font-mono text-amber-100">
+                    {diagnostics.supabaseProjectHost || 'Supabase'}
+                  </code>
+                  , but required Admin tables/columns were not found. Run the updated{' '}
+                  <code className="font-mono text-amber-100">supabase/admin_control_center.sql</code>{' '}
+                  in Supabase SQL Editor (including{' '}
+                  <code className="font-mono text-amber-100">NOTIFY pgrst, &apos;reload schema&apos;;</code>
+                  ).
+                </span>
+                {missingTablesText && (
+                  <div className="text-[11px] font-mono text-amber-300">
+                    Missing / stale cache: {missingTablesText}
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold whitespace-nowrap"
+            >
+              View Setup Checklist
+            </button>
+          </div>
+        )
       )}
 
       {/* Website Status Strip */}

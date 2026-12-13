@@ -50,6 +50,7 @@ const DURATION_PRESETS: Array<{ value: QuickBanDraft['durationPreset']; label: s
 export function AdminVisitorsManager({
   visitors,
   schemaMissing,
+  dbError,
   loading,
   onReload,
   onToast,
@@ -57,6 +58,7 @@ export function AdminVisitorsManager({
 }: {
   visitors: AdminVisitorRecord[];
   schemaMissing: boolean;
+  dbError?: string | null;
   loading: boolean;
   onReload: () => Promise<void> | void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
@@ -168,11 +170,17 @@ export function AdminVisitorsManager({
         </span>
       </div>
 
-      {schemaMissing && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
-          Visitor presence table is not initialized yet. Run{' '}
-          <code className="font-mono">supabase/admin_control_center.sql</code> in Supabase SQL Editor.
+      {dbError ? (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
+          Supabase connection error: {dbError}
         </div>
+      ) : (
+        schemaMissing && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+            Visitor presence table is not initialized yet. Run{' '}
+            <code className="font-mono">supabase/admin_control_center.sql</code> in Supabase SQL Editor.
+          </div>
+        )
       )}
 
       <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -387,6 +395,7 @@ export function AdminVisitorsManager({
 export function AdminBansManager({
   bans,
   schemaMissing,
+  dbError,
   loading,
   onReload,
   onToast,
@@ -394,6 +403,7 @@ export function AdminBansManager({
 }: {
   bans: AdminBanRecord[];
   schemaMissing: boolean;
+  dbError?: string | null;
   loading: boolean;
   onReload: () => Promise<void> | void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
@@ -480,10 +490,16 @@ export function AdminBansManager({
         </span>
       </div>
 
-      {schemaMissing && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
-          Visitor bans table requires running <code className="font-mono">supabase/admin_control_center.sql</code>.
+      {dbError ? (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
+          Supabase connection error: {dbError}
         </div>
+      ) : (
+        schemaMissing && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+            Visitor bans table requires running <code className="font-mono">supabase/admin_control_center.sql</code>.
+          </div>
+        )
       )}
 
       {/* Manual Ban Creator */}

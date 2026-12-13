@@ -149,13 +149,27 @@ export function AdminNotificationsCenter({
           <div className="text-xs text-slate-400">Push Storage & Logs</div>
           <div
             className={`text-sm font-semibold flex items-center gap-1.5 pt-1 ${
-              diagnostics.schemaReady ? 'text-emerald-400' : 'text-amber-400'
+              diagnostics.schemaReady
+                ? 'text-emerald-400'
+                : diagnostics.dbError || !diagnostics.storageReady
+                  ? 'text-rose-400'
+                  : 'text-amber-400'
             }`}
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>{diagnostics.schemaReady ? 'Schema Ready' : 'Run SQL Migration'}</span>
+            <span>
+              {diagnostics.schemaReady
+                ? 'Schema Ready'
+                : !diagnostics.storageReady
+                  ? 'Missing Service Key'
+                  : diagnostics.dbError
+                    ? 'DB Auth Error'
+                    : 'Run SQL Migration'}
+            </span>
           </div>
-          <div className="text-[11px] text-slate-400">Service Worker + /api/push/*</div>
+          <div className="text-[11px] text-slate-400 truncate" title={diagnostics.dbError || undefined}>
+            {diagnostics.dbError || 'Service Worker + /api/push/*'}
+          </div>
         </div>
       </div>
 
@@ -333,12 +347,14 @@ type ControlsState = Omit<SiteConfig, 'updatedAt'> & { updatedAt: string | null 
 export function AdminWebsiteControls({
   controls,
   schemaReady,
+  dbError,
   loading,
   onSaved,
   onToast,
 }: {
   controls: ControlsState | null;
   schemaReady: boolean;
+  dbError?: string | null;
   loading: boolean;
   onSaved: () => Promise<void> | void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
@@ -421,11 +437,17 @@ export function AdminWebsiteControls({
 
   return (
     <form onSubmit={handleSave} className="space-y-5">
-      {!schemaReady && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
-          Run <code className="font-mono">supabase/admin_control_center.sql</code> before saving
-          website controls persistently.
+      {dbError ? (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
+          Supabase connection error: {dbError}
         </div>
+      ) : (
+        !schemaReady && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+            Run <code className="font-mono">supabase/admin_control_center.sql</code> before saving
+            website controls persistently.
+          </div>
+        )
       )}
 
       {/* Feature Toggles */}
@@ -629,6 +651,14 @@ export function AdminWebsiteControls({
   );
 }
 
+function isoToLocalInput(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function AdminMaintenancePanel({
   controls,
   loading,
@@ -644,14 +674,14 @@ export function AdminMaintenancePanel({
 }) {
   const [enabled, setEnabled] = useState(Boolean(controls?.maintenanceMode));
   const [message, setMessage] = useState(controls?.maintenanceMessage || '');
-  const [eta, setEta] = useState(controls?.maintenanceEta || '');
+  const [eta, setEta] = useState(isoToLocalInput(controls?.maintenanceEta));
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (controls) {
       setEnabled(controls.maintenanceMode);
       setMessage(controls.maintenanceMessage);
-      setEta(controls.maintenanceEta || '');
+      setEta(isoToLocalInput(controls.maintenanceEta));
     }
   }, [controls]);
 
@@ -662,12 +692,14 @@ export function AdminMaintenancePanel({
   async function persistMaintenance(nextEnabled: boolean) {
     setSaving(true);
     try {
+      const parsedEta = eta.trim() ? new Date(eta.trim()) : null;
+      const etaIso = parsedEta && !Number.isNaN(parsedEta.getTime()) ? parsedEta.toISOString() : null;
       await saveAdminControls({
         maintenanceMode: nextEnabled,
         maintenanceMessage:
           message.trim() ||
           'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
-        maintenanceEta: eta.trim() || null,
+        maintenanceEta: etaIso,
       });
       setEnabled(nextEnabled);
       onToast(
@@ -736,11 +768,9 @@ export function AdminMaintenancePanel({
           <div className="space-y-1">
             <label className="text-slate-400 block">Optional Estimated Return (ETA)</label>
             <input
-              type="text"
+              type="datetime-local"
               value={eta}
               onChange={(e) => setEta(e.target.value)}
-              maxLength={80}
-              placeholder="e.g. Back in 15 mins / 8:30 PM"
               className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100"
             />
             <button
@@ -773,7 +803,7 @@ export function AdminMaintenancePanel({
           </p>
           {eta.trim() && (
             <p className="text-[11px] font-mono-tabular text-slate-400">
-              Estimated return: {eta}
+              Estimated return: {new Date(eta).toLocaleString()}
             </p>
           )}
         </div>

@@ -93,6 +93,12 @@ export interface AdminOverviewData {
   recentLogs: AdminAuditLogRecord[];
   diagnostics: {
     supabaseServiceConfigured: boolean;
+    dbConfigured?: boolean;
+    dbConnected?: boolean;
+    dbError?: string | null;
+    keyTypeWarning?: string | null;
+    supabaseProjectHost?: string | null;
+    missingTables?: string[];
     vapidConfigured: boolean;
     adminEnvConfigured: boolean;
     schemaReady: boolean;
@@ -213,6 +219,7 @@ export interface AdminPushDiagnostics {
   vapidSubject: string;
   storageReady: boolean;
   schemaReady: boolean;
+  dbError?: string | null;
   totalSubscribers: number;
   activeSubscribers: number;
   invalidSubscribers: number;
@@ -281,6 +288,12 @@ export interface AdminStorageDiagnostics {
     adminEnvConfigured: boolean;
     adminUsername: string;
     supabaseServiceConfigured: boolean;
+    dbConfigured?: boolean;
+    dbConnected?: boolean;
+    dbError?: string | null;
+    keyTypeWarning?: string | null;
+    supabaseProjectHost?: string | null;
+    missingTables?: string[];
     vapidConfigured: boolean;
     schemaReady: boolean;
     inactivityTimeoutMinutes: number;
@@ -352,6 +365,8 @@ export async function moderateAdminComment(params: {
 export async function fetchAdminVisitors(): Promise<{
   visitors: AdminVisitorRecord[];
   schemaMissing: boolean;
+  dbConfigured?: boolean;
+  dbError?: string;
 }> {
   return adminFetch('/api/admin/visitors');
 }
@@ -359,6 +374,8 @@ export async function fetchAdminVisitors(): Promise<{
 export async function fetchAdminBans(): Promise<{
   bans: AdminBanRecord[];
   schemaMissing: boolean;
+  dbConfigured?: boolean;
+  dbError?: string;
 }> {
   return adminFetch('/api/admin/bans');
 }
@@ -483,6 +500,8 @@ export async function saveAdminControls(
 export async function fetchAdminLogs(): Promise<{
   logs: AdminAuditLogRecord[];
   schemaMissing: boolean;
+  dbConfigured?: boolean;
+  dbError?: string;
 }> {
   return adminFetch('/api/admin/logs');
 }
