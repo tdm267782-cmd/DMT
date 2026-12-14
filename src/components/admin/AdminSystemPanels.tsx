@@ -75,8 +75,8 @@ export function AdminLogsPanel({
         )
       )}
 
-      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[200px]">
+      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3 sm:p-3.5 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3">
+        <div className="relative flex-1 min-w-0 sm:min-w-[200px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
@@ -91,7 +91,7 @@ export function AdminLogsPanel({
           aria-label="Filter logs by action"
           value={actionFilter}
           onChange={(e) => setActionFilter(e.target.value)}
-          className="h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200"
+          className="h-9 w-full sm:w-auto rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200"
         >
           <option value="">All Action Types ({logs.length})</option>
           {actionTypes.map((type) => (
@@ -110,17 +110,17 @@ export function AdminLogsPanel({
       ) : (
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] divide-y divide-white/[0.06]">
           {filtered.map((log) => (
-            <div key={log.id} className="p-4 space-y-1 text-xs">
+            <div key={log.id} className="p-3 sm:p-4 space-y-1 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <FileClock className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                  <span className="font-semibold text-slate-100">{log.summary}</span>
+                <div className="flex items-start gap-2 min-w-0">
+                  <FileClock className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" />
+                  <span className="font-semibold text-slate-100 break-words">{log.summary}</span>
                 </div>
                 <span className="font-mono-tabular text-[11px] text-slate-500">
                   {formatAdminDate(log.created_at)}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-slate-400">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-slate-400 break-all">
                 <span>Action: {log.action_type}</span>
                 <span>Target: {log.target_type}{log.target_id ? ` (${log.target_id})` : ''}</span>
                 <span>Admin: {log.admin_username}</span>

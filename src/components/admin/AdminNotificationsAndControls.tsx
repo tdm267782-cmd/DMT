@@ -274,22 +274,22 @@ export function AdminNotificationsCenter({
         ) : (
           <div className="divide-y divide-white/[0.06]">
             {diagnostics.recentLogs.map((log) => (
-              <div key={log.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-semibold text-slate-200">
+              <div key={log.id} className="px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <div className="font-semibold text-slate-200 break-words">
                     [{log.event_type}] {log.title}
                   </div>
-                  <div className="text-[11px] font-mono-tabular text-slate-400">
+                  <div className="text-[11px] font-mono-tabular text-slate-400 break-words">
                     {formatAdminDate(log.created_at)} · Sent: {log.sent_count}/{log.subscriber_count} ·
                     Failed: {log.failed_count} · Invalid deactivated: {log.invalid_removed}
                   </div>
                   {log.error_summary && (
-                    <div className="text-[11px] text-rose-400 truncate max-w-xl">
+                    <div className="text-[11px] text-rose-400 break-words">
                       {log.error_summary}
                     </div>
                   )}
                 </div>
-                <span className="text-[11px] font-semibold uppercase text-blue-300">
+                <span className="text-[11px] font-semibold uppercase text-blue-300 shrink-0">
                   {log.status_summary}
                 </span>
               </div>
@@ -308,9 +308,9 @@ export function AdminNotificationsCenter({
         ) : (
           <div className="divide-y divide-white/[0.06]">
             {diagnostics.subscribers.map((sub) => (
-              <div key={sub.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="space-y-0.5 min-w-0">
-                  <div className="flex items-center gap-2">
+              <div key={sub.id} className="px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono-tabular font-semibold text-slate-200">
                       {sub.endpointHash.slice(0, 14)}...
                     </span>
@@ -323,11 +323,11 @@ export function AdminNotificationsCenter({
                       {sub.isActive ? 'Active' : 'Invalid'}
                     </span>
                   </div>
-                  <div className="text-[11px] font-mono-tabular text-slate-400">
+                  <div className="text-[11px] font-mono-tabular text-slate-400 break-words">
                     Prefs: {[sub.notifyNewPosts && 'NewPosts', sub.notifyComments && 'Comments', sub.notifyLikes && 'Likes'].filter(Boolean).join(', ') || 'None'} · Fails: {sub.failCount} · HTTP: {sub.lastHttpStatus ?? '—'}
                   </div>
                   {sub.lastError && (
-                    <div className="text-[11px] text-rose-400 truncate max-w-xl">{sub.lastError}</div>
+                    <div className="text-[11px] text-rose-400 break-words">{sub.lastError}</div>
                   )}
                 </div>
                 <span className="text-[11px] font-mono-tabular text-slate-500">

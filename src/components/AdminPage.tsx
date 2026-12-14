@@ -108,6 +108,8 @@ export function AdminPage(_props: AdminPageProps) {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   const [section, setSection] = useState<AdminSectionId>('overview');
+  const [postsSearchQuery, setPostsSearchQuery] = useState('');
+  const [visitorsSearchQuery, setVisitorsSearchQuery] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingSection, setLoadingSection] = useState(false);
@@ -539,7 +541,7 @@ export function AdminPage(_props: AdminPageProps) {
   );
 
   return (
-    <div className="min-h-screen bg-[#090D16] text-slate-100 flex">
+    <div className="min-h-screen bg-[#090D16] text-slate-100 flex overflow-x-hidden">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block w-[260px] shrink-0 border-r border-white/[0.08] bg-[#0B1120] sticky top-0 h-screen overflow-y-auto">
         {renderSidebarContent()}
@@ -552,7 +554,7 @@ export function AdminPage(_props: AdminPageProps) {
             onClick={() => setMobileMenuOpen(false)}
             className="fixed inset-0 bg-black/75 backdrop-blur-sm"
           />
-          <aside className="relative w-72 max-w-[82vw] h-full bg-[#0B1120] border-r border-white/10 overflow-y-auto z-10">
+          <aside className="relative w-72 max-w-[85vw] h-full bg-[#0B1120] border-r border-white/10 overflow-y-auto z-10">
             <div className="flex justify-end p-2">
               <button
                 type="button"
@@ -570,7 +572,7 @@ export function AdminPage(_props: AdminPageProps) {
 
       {/* Main Workspace Viewport */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-[#090D16]/90 backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 bg-[#090D16]/90 backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
@@ -618,7 +620,7 @@ export function AdminPage(_props: AdminPageProps) {
         </header>
 
         {/* Mobile Quick Horizontal Section Switcher */}
-        <div className="lg:hidden px-4 py-2 border-b border-white/[0.06] bg-[#0B1120] flex items-center gap-1.5 overflow-x-auto">
+        <div className="lg:hidden px-3 py-2 border-b border-white/[0.06] bg-[#0B1120] flex items-center gap-1.5 overflow-x-auto">
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
@@ -635,7 +637,7 @@ export function AdminPage(_props: AdminPageProps) {
           ))}
         </div>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto">
+        <main className="flex-1 p-3 sm:p-6 max-w-6xl w-full mx-auto">
           {section === 'overview' && (
             <AdminOverview
               data={overview}
@@ -648,6 +650,12 @@ export function AdminPage(_props: AdminPageProps) {
             <AdminPostsManager
               posts={posts}
               loading={loadingSection}
+              initialSearch={postsSearchQuery}
+              onClearInitialSearch={() => setPostsSearchQuery('')}
+              onJumpToUser={(query) => {
+                setVisitorsSearchQuery(query);
+                handleSelectSection('visitors');
+              }}
               onReload={() => loadSectionData('posts')}
               onToast={addToast}
               onConfirm={(d) => setConfirmDialog(d)}
@@ -670,6 +678,12 @@ export function AdminPage(_props: AdminPageProps) {
               schemaMissing={visitorsSchemaMissing}
               dbError={visitorsDbError}
               loading={loadingSection}
+              initialSearch={visitorsSearchQuery}
+              onClearInitialSearch={() => setVisitorsSearchQuery('')}
+              onViewUserPosts={(query) => {
+                setPostsSearchQuery(query);
+                handleSelectSection('posts');
+              }}
               onReload={() => loadSectionData('visitors')}
               onToast={addToast}
               onConfirm={(d) => setConfirmDialog(d)}

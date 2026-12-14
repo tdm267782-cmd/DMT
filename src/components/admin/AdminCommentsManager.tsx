@@ -80,8 +80,8 @@ export function AdminCommentsManager({
 
   return (
     <div className="space-y-4">
-      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[200px]">
+      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3 sm:p-3.5 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3">
+        <div className="relative flex-1 min-w-0 sm:min-w-[200px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
@@ -92,32 +92,34 @@ export function AdminCommentsManager({
           />
         </div>
 
-        <select
-          aria-label="Filter comments by type"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value as CommentFilter)}
-          className="h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-        >
-          <option value="all">All ({comments.length})</option>
-          <option value="comments">Top-level Comments</option>
-          <option value="replies">Replies Only</option>
-          <option value="hidden">Hidden</option>
-          <option value="reported">Reported</option>
-        </select>
+        <div className="grid grid-cols-1 sm:flex items-center gap-2">
+          <select
+            aria-label="Filter comments by type"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value as CommentFilter)}
+            className="h-9 w-full sm:w-auto rounded-lg bg-[#090D16] border border-white/10 px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+          >
+            <option value="all">All ({comments.length})</option>
+            <option value="comments">Top-level Comments</option>
+            <option value="replies">Replies Only</option>
+            <option value="hidden">Hidden</option>
+            <option value="reported">Reported</option>
+          </select>
 
-        <select
-          aria-label="Filter comments by parent post"
-          value={postFilter}
-          onChange={(e) => setPostFilter(e.target.value)}
-          className="h-9 max-w-[240px] rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-        >
-          <option value="">All Parent Posts</option>
-          {uniquePosts.map(([id, snippet]) => (
-            <option key={id} value={id}>
-              {snippet.slice(0, 42)}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Filter comments by parent post"
+            value={postFilter}
+            onChange={(e) => setPostFilter(e.target.value)}
+            className="h-9 w-full sm:max-w-[240px] rounded-lg bg-[#090D16] border border-white/10 px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+          >
+            <option value="">All Parent Posts</option>
+            {uniquePosts.map(([id, snippet]) => (
+              <option key={id} value={id}>
+                {snippet.slice(0, 42)}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {filtered.length === 0 ? (
@@ -128,7 +130,7 @@ export function AdminCommentsManager({
       ) : (
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] divide-y divide-white/[0.06]">
           {filtered.map((c) => (
-            <div key={c.id} className="p-4 flex flex-wrap items-start justify-between gap-3">
+            <div key={c.id} className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
               <div className="space-y-1.5 min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-semibold text-slate-100">{c.authorAlias}</span>
@@ -161,18 +163,18 @@ export function AdminCommentsManager({
 
                 <p className="text-xs text-slate-200 leading-relaxed break-words">{c.content}</p>
 
-                <div className="text-[11px] text-slate-400 truncate">
+                <div className="text-[11px] text-slate-400 break-words">
                   Parent post ({c.parentPostAuthor || 'Anonymous'}):{' '}
                   <span className="text-slate-300">{c.parentPostSnippet || c.postId}</span>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 w-full sm:w-auto pt-2 sm:pt-0 border-t border-white/[0.06] sm:border-0 shrink-0">
                 <button
                   type="button"
                   disabled={busyId === c.id}
                   onClick={() => void handleAction(c, c.isHidden ? 'restore' : 'hide')}
-                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
+                  className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {c.isHidden ? (
                     <>
@@ -200,7 +202,7 @@ export function AdminCommentsManager({
                       onConfirm: () => handleAction(c, 'delete'),
                     })
                   }
-                  className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 disabled:opacity-50"
+                  className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 inline-flex items-center justify-center disabled:opacity-50"
                   title="Delete permanently"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

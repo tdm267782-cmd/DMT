@@ -111,6 +111,17 @@ export interface AdminPostRecord {
   hasExpiry: boolean;
   authorAlias: string;
   authorKeyHash: string;
+  authorVisitorId?: string | null;
+  authorIpHash?: string | null;
+  authorIpHint?: string | null;
+  authorDeviceBrowser?: string | null;
+  authorActiveBan?: {
+    id: string;
+    banType: string;
+    banScope: string;
+    reason: string;
+    expiresAt: string | null;
+  } | null;
   content: string;
   originalContent?: string;
   images: string[];
@@ -156,6 +167,7 @@ export interface AdminCommentRecord {
 
 export interface AdminVisitorRecord {
   visitorId: string;
+  authorKeyHash?: string | null;
   ipHint: string;
   ipHash: string | null;
   deviceBrowser: string;

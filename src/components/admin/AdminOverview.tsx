@@ -222,7 +222,7 @@ export function AdminOverview({
       </section>
 
       {/* Primary KPI Grid */}
-      <section className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3">
+      <section className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
         {kpiCards.map((card) => {
           const Icon = card.icon;
           return (
@@ -230,13 +230,13 @@ export function AdminOverview({
               key={card.label}
               type="button"
               onClick={() => onNavigate(card.target)}
-              className="text-left rounded-xl bg-[#0F172A] border border-white/[0.08] hover:border-blue-500/45 p-4 space-y-2 transition-colors"
+              className="text-left rounded-xl bg-[#0F172A] border border-white/[0.08] hover:border-blue-500/45 p-3 sm:p-4 space-y-1.5 sm:space-y-2 transition-colors"
             >
               <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
                 <span className="truncate">{card.label}</span>
                 <Icon className={`w-4 h-4 shrink-0 ${card.accent}`} />
               </div>
-              <div className="text-2xl font-bold font-mono-tabular text-slate-100">
+              <div className="text-xl sm:text-2xl font-bold font-mono-tabular text-slate-100">
                 {card.value}
               </div>
               <div className="text-[11px] text-slate-400 truncate">{card.sub}</div>

@@ -1,8 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Ban,
+  Check,
   CheckSquare,
+  Copy,
   Eye,
   EyeOff,
+  Filter,
   Loader2,
   MessageSquare,
   Pencil,
@@ -12,6 +16,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -27,6 +32,7 @@ import {
   formatAdminDate,
   type ConfirmDialogState,
 } from './AdminShared';
+import { AdminQuickBanModal, type QuickBanDraft } from './AdminVisitorsAndBans';
 
 type PostFilter = 'all' | 'text' | 'image' | 'hidden' | 'pinned' | 'featured' | 'expired';
 type PostSort = 'newest' | 'oldest' | 'popular';
@@ -34,27 +40,42 @@ type PostSort = 'newest' | 'oldest' | 'popular';
 export function AdminPostsManager({
   posts,
   loading,
+  initialSearch,
+  onClearInitialSearch,
+  onJumpToUser,
   onReload,
   onToast,
   onConfirm,
 }: {
   posts: AdminPostRecord[];
   loading: boolean;
+  initialSearch?: string;
+  onClearInitialSearch?: () => void;
+  onJumpToUser?: (userQuery: string) => void;
   onReload: () => Promise<void> | void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
   onConfirm: (dialog: ConfirmDialogState) => void;
 }) {
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch || '');
   const [filter, setFilter] = useState<PostFilter>('all');
   const [sort, setSort] = useState<PostSort>('newest');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [banDraft, setBanDraft] = useState<QuickBanDraft | null>(null);
 
   const [inspectedPost, setInspectedPost] = useState<AdminPostRecord | null>(null);
   const [inspectedComments, setInspectedComments] = useState<AdminCommentRecord[]>([]);
   const [loadingComments, setLoadingComments] = useState(false);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+
+  useEffect(() => {
+    if (typeof initialSearch === 'string' && initialSearch.trim()) {
+      setSearch(initialSearch);
+      setFilter('all');
+    }
+  }, [initialSearch]);
 
   const filteredPosts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -69,6 +90,8 @@ export function AdminPostsManager({
       return (
         p.id.toLowerCase().includes(q) ||
         p.authorAlias.toLowerCase().includes(q) ||
+        (p.authorVisitorId || '').toLowerCase().includes(q) ||
+        (p.authorKeyHash || '').toLowerCase().includes(q) ||
         p.content.toLowerCase().includes(q) ||
         p.topics.some((t) => t.toLowerCase().includes(q))
       );
@@ -81,6 +104,45 @@ export function AdminPostsManager({
     });
     return rows;
   }, [posts, search, filter, sort]);
+
+  function handleSearchChange(next: string) {
+    setSearch(next);
+    if (!next.trim() && onClearInitialSearch) {
+      onClearInitialSearch();
+    }
+  }
+
+  function handleCopyAuthorId(id: string) {
+    if (!id) return;
+    navigator.clipboard?.writeText(id).then(
+      () => {
+        setCopiedId(id);
+        onToast('info', `Copied ID: ${id}`);
+        window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+      },
+      () => onToast('info', `ID: ${id}`)
+    );
+  }
+
+  function handleOpenBanForPost(post: AdminPostRecord) {
+    if (!post.authorVisitorId && !post.authorIpHash) {
+      onToast(
+        'info',
+        'This legacy post was published before visitor session tracking. Filter their other posts or delete this post directly.'
+      );
+      return;
+    }
+    setBanDraft({
+      visitorId: post.authorVisitorId || '',
+      ipHash: post.authorIpHash || '',
+      ipHint: post.authorIpHint || '',
+      banType: 'temporary',
+      banScope: post.authorVisitorId ? 'visitor' : 'ip',
+      durationPreset: '1440',
+      customHours: '12',
+      reason: `Moderation action on post ${post.id}`,
+    });
+  }
 
   function toggleSelect(id: string) {
     setSelectedIds((prev) => {
@@ -211,48 +273,66 @@ export function AdminPostsManager({
   return (
     <div className="space-y-4">
       {/* Search & Filters */}
-      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[220px]">
+      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3 sm:p-3.5 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3">
+        <div className="relative flex-1 min-w-0 sm:min-w-[220px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search post content, author alias, ID, or #topic..."
+            onChange={(e) => handleSearchChange(e.target.value)}
+            placeholder="Search content, alias, dm_vis_ ID, post ID, or #topic..."
             className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
           />
         </div>
 
-        <select
-          aria-label="Filter posts"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value as PostFilter)}
-          className="h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-        >
-          <option value="all">All Posts ({posts.length})</option>
-          <option value="text">Text Only</option>
-          <option value="image">Image Posts</option>
-          <option value="hidden">Hidden</option>
-          <option value="pinned">Pinned</option>
-          <option value="featured">Featured</option>
-          <option value="expired">Expired (30d)</option>
-        </select>
+        <div className="grid grid-cols-2 sm:flex items-center gap-2">
+          <select
+            aria-label="Filter posts"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value as PostFilter)}
+            className="h-9 w-full sm:w-auto rounded-lg bg-[#090D16] border border-white/10 px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+          >
+            <option value="all">All Posts ({posts.length})</option>
+            <option value="text">Text Only</option>
+            <option value="image">Image Posts</option>
+            <option value="hidden">Hidden</option>
+            <option value="pinned">Pinned</option>
+            <option value="featured">Featured</option>
+            <option value="expired">Expired (30d)</option>
+          </select>
 
-        <select
-          aria-label="Sort posts"
-          value={sort}
-          onChange={(e) => setSort(e.target.value as PostSort)}
-          className="h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-        >
-          <option value="newest">Sort: Newest</option>
-          <option value="oldest">Sort: Oldest</option>
-          <option value="popular">Sort: Most Popular</option>
-        </select>
+          <select
+            aria-label="Sort posts"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as PostSort)}
+            className="h-9 w-full sm:w-auto rounded-lg bg-[#090D16] border border-white/10 px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+          >
+            <option value="newest">Sort: Newest</option>
+            <option value="oldest">Sort: Oldest</option>
+            <option value="popular">Sort: Most Popular</option>
+          </select>
+        </div>
       </div>
+
+      {search.trim() && (
+        <div className="rounded-xl bg-blue-500/10 border border-blue-500/30 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-200">
+          <span className="min-w-0 break-all">
+            Filtering posts matching: <strong className="font-mono-tabular">{search.trim()}</strong>{' '}
+            ({filteredPosts.length} found)
+          </span>
+          <button
+            type="button"
+            onClick={() => handleSearchChange('')}
+            className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 text-[11px] font-medium shrink-0"
+          >
+            Clear filter
+          </button>
+        </div>
+      )}
 
       {/* Bulk Action Bar */}
       {selectedIds.size > 0 && (
-        <div className="rounded-xl bg-blue-500/10 border border-blue-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="rounded-xl bg-blue-500/10 border border-blue-500/35 px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-semibold text-blue-200 font-mono-tabular">
             {selectedIds.size} selected
           </span>
@@ -283,7 +363,7 @@ export function AdminPostsManager({
         />
       ) : (
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.06] text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-b border-white/[0.06] text-[11px] text-slate-400">
             <button
               type="button"
               onClick={toggleSelectAllVisible}
@@ -303,10 +383,11 @@ export function AdminPostsManager({
             {filteredPosts.map((post) => {
               const isSelected = selectedIds.has(post.id);
               const isEditingThis = editingPostId === post.id;
+              const exactLookupId = post.authorVisitorId || post.authorKeyHash || '';
               return (
-                <div key={post.id} className="p-4 space-y-2.5 hover:bg-white/[0.02] transition-colors">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                <div key={post.id} className="p-3 sm:p-4 space-y-2.5 hover:bg-white/[0.02] transition-colors">
+                  <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 sm:gap-3 min-w-0 flex-1">
                       <button
                         type="button"
                         onClick={() => toggleSelect(post.id)}
@@ -319,11 +400,11 @@ export function AdminPostsManager({
                           <Square className="w-4 h-4" />
                         )}
                       </button>
-                      <div className="min-w-0 space-y-1 flex-1">
+                      <div className="min-w-0 space-y-1.5 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-semibold text-slate-100">{post.authorAlias}</span>
                           <span className="font-mono-tabular text-[11px] text-slate-500">
-                            {post.id.slice(0, 10)}
+                            #{post.id.slice(0, 10)}
                           </span>
                           <span className="text-[11px] text-slate-400">
                             {post.images.length > 0 ? `${post.images.length} img` : 'text-only'}
@@ -353,7 +434,63 @@ export function AdminPostsManager({
                               {post.reportCount} report(s)
                             </span>
                           )}
+                          {post.authorActiveBan && (
+                            <span className="text-[10px] font-semibold uppercase text-rose-300 bg-rose-500/15 px-1.5 py-0.5 rounded">
+                              Banned: {post.authorActiveBan.banType}
+                            </span>
+                          )}
                         </div>
+
+                        {/* Author Identity Strip: exact User ID searchable in Users & Posts tabs */}
+                        {exactLookupId ? (
+                          <div className="rounded-lg bg-[#090D16] border border-white/[0.06] px-2.5 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]">
+                            <span className="text-slate-400 shrink-0">
+                              {post.authorVisitorId ? 'User ID:' : 'Legacy Author Key:'}
+                            </span>
+                            <code className="font-mono-tabular text-blue-300 break-all">
+                              {exactLookupId}
+                            </code>
+                            <div className="flex flex-wrap items-center gap-1 ml-auto">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyAuthorId(exactLookupId)}
+                                className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 inline-flex items-center gap-1"
+                                title="Copy exact User ID"
+                              >
+                                {copiedId === exactLookupId ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                <span>Copy ID</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSearchChange(exactLookupId)}
+                                className="px-2 py-0.5 rounded bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 inline-flex items-center gap-1"
+                                title="View all posts made by this user"
+                              >
+                                <Filter className="w-3 h-3" />
+                                <span>All Their Posts</span>
+                              </button>
+                              {onJumpToUser && (
+                                <button
+                                  type="button"
+                                  onClick={() => onJumpToUser(exactLookupId)}
+                                  className="px-2 py-0.5 rounded bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 inline-flex items-center gap-1"
+                                  title="Open in User Management tab"
+                                >
+                                  <Users className="w-3 h-3" />
+                                  <span>In Users Tab</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500">
+                            No tracked visitor ID stored on this legacy post
+                          </div>
+                        )}
 
                         {isEditingThis ? (
                           <div className="space-y-2 pt-1">
@@ -400,11 +537,11 @@ export function AdminPostsManager({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 w-full md:w-auto pt-2 md:pt-0 border-t border-white/[0.06] md:border-0 shrink-0">
                       <button
                         type="button"
                         onClick={() => void openPostInspector(post)}
-                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
                         title="Inspect post details and comments"
                       >
                         <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
@@ -413,11 +550,21 @@ export function AdminPostsManager({
 
                       <button
                         type="button"
+                        onClick={() => handleOpenBanForPost(post)}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-xs font-medium inline-flex items-center gap-1"
+                        title="Ban or kick this post's author"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>Ban User</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => {
                           setEditingPostId(isEditingThis ? null : post.id);
                           setEditDraft(post.content);
                         }}
-                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300"
+                        className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 inline-flex items-center justify-center"
                         title="Edit post content"
                       >
                         <Pencil className="w-3.5 h-3.5" />
@@ -427,7 +574,7 @@ export function AdminPostsManager({
                         type="button"
                         disabled={Boolean(busyAction)}
                         onClick={() => void runSingleAction(post, post.isHidden ? 'restore' : 'hide')}
-                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300"
+                        className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 inline-flex items-center justify-center"
                         title={post.isHidden ? 'Restore post' : 'Hide post'}
                       >
                         {post.isHidden ? (
@@ -441,7 +588,7 @@ export function AdminPostsManager({
                         type="button"
                         disabled={Boolean(busyAction)}
                         onClick={() => void runSingleAction(post, post.isPinned ? 'unpin' : 'pin')}
-                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300"
+                        className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 inline-flex items-center justify-center"
                         title={post.isPinned ? 'Unpin post' : 'Pin post'}
                       >
                         {post.isPinned ? (
@@ -457,7 +604,7 @@ export function AdminPostsManager({
                         onClick={() =>
                           void runSingleAction(post, post.isFeatured ? 'unfeature' : 'feature')
                         }
-                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300"
+                        className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 inline-flex items-center justify-center"
                         title={post.isFeatured ? 'Remove featured' : 'Feature post'}
                       >
                         <Sparkles
@@ -477,7 +624,7 @@ export function AdminPostsManager({
                             onConfirm: () => runSingleAction(post, 'delete'),
                           })
                         }
-                        className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400"
+                        className="min-h-[34px] min-w-[34px] p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 inline-flex items-center justify-center"
                         title="Delete permanently"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -496,40 +643,103 @@ export function AdminPostsManager({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
         >
-          <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
-              <div>
+          <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-white/[0.08] flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
                 <h3 className="text-sm font-semibold text-slate-100">
                   Post Details · {inspectedPost.authorAlias}
                 </h3>
-                <p className="text-[11px] font-mono-tabular text-slate-400">
-                  ID: {inspectedPost.id} · Created {formatAdminDate(inspectedPost.createdAt)}
+                <p className="text-[11px] font-mono-tabular text-slate-400 break-all">
+                  Post ID: {inspectedPost.id} · Created {formatAdminDate(inspectedPost.createdAt)}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setInspectedPost(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto space-y-5">
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+              {(inspectedPost.authorVisitorId || inspectedPost.authorKeyHash) && (
+                <div className="rounded-xl bg-[#090D16] border border-white/[0.08] p-3 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-400">
+                      {inspectedPost.authorVisitorId ? 'Exact User ID:' : 'Legacy Author Key:'}
+                    </span>
+                    <code className="font-mono-tabular text-blue-300 break-all">
+                      {inspectedPost.authorVisitorId || inspectedPost.authorKeyHash}
+                    </code>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyAuthorId(
+                          inspectedPost.authorVisitorId || inspectedPost.authorKeyHash || ''
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy ID</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSearchChange(
+                          inspectedPost.authorVisitorId || inspectedPost.authorKeyHash || ''
+                        );
+                        setInspectedPost(null);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 inline-flex items-center gap-1"
+                    >
+                      <Filter className="w-3 h-3" />
+                      <span>All Posts By Author</span>
+                    </button>
+                    {onJumpToUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetId =
+                            inspectedPost.authorVisitorId || inspectedPost.authorKeyHash || '';
+                          setInspectedPost(null);
+                          onJumpToUser(targetId);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 inline-flex items-center gap-1"
+                      >
+                        <Users className="w-3 h-3" />
+                        <span>Open in User Management</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenBanForPost(inspectedPost)}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 font-medium inline-flex items-center gap-1"
+                    >
+                      <Ban className="w-3 h-3" />
+                      <span>Ban User</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-3">
-                <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed break-words">
                   {inspectedPost.content || '(No text content)'}
                 </p>
                 {inspectedPost.images.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     {inspectedPost.images.map((url, idx) => (
                       <img
                         key={idx}
                         src={url}
                         alt={`Post attachment ${idx + 1}`}
-                        className="w-full h-28 object-cover rounded-lg border border-white/10"
+                        className="w-full h-36 sm:h-28 object-cover rounded-lg border border-white/10"
                       />
                     ))}
                   </div>
@@ -552,7 +762,7 @@ export function AdminPostsManager({
                     {inspectedComments.map((c) => (
                       <div
                         key={c.id}
-                        className="rounded-xl bg-[#090D16] border border-white/[0.06] p-3 flex items-start justify-between gap-3"
+                        className="rounded-xl bg-[#090D16] border border-white/[0.06] p-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5"
                       >
                         <div className="space-y-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -614,6 +824,15 @@ export function AdminPostsManager({
           </div>
         </div>
       )}
+
+      <AdminQuickBanModal
+        draft={banDraft}
+        onChange={setBanDraft}
+        onClose={() => setBanDraft(null)}
+        onSuccess={onReload}
+        onToast={onToast}
+        onConfirm={onConfirm}
+      />
     </div>
   );
 }

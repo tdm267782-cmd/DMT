@@ -565,8 +565,10 @@ export async function handleApiRequest(
       }
 
       if (!isEdit && visitorId) {
+        const authorKeyHash = typeof body.authorKeyHash === 'string' ? body.authorKeyHash.trim() : '';
         void recordVisitorHeartbeat({
           visitorId,
+          authorKeyHash,
           ipHash,
           ipHint: maskIpHint(rawIp),
           deviceBrowser: parseDeviceBrowser(String(req.headers['user-agent'] || '')),
@@ -1359,10 +1361,12 @@ export async function handleApiRequest(
       // 2. Posts Management
       // -----------------------------------------------------------------------
       if (route === '/api/admin/posts' && method === 'GET') {
-        const [postsRaw, postModMap, reportsRes] = await Promise.all([
+        const [postsRaw, postModMap, reportsRes, visitorSessionsRes, bansRes] = await Promise.all([
           listFirestorePostsRest(),
           getPostModerationMap(),
           listModerationReports(400),
+          listVisitorSessions(500),
+          listVisitorBans(300),
         ]);
 
         const reportCountsByPost = new Map<string, number>();
@@ -1370,12 +1374,66 @@ export async function handleApiRequest(
           reportCountsByPost.set(r.post_id, (reportCountsByPost.get(r.post_id) || 0) + 1);
         }
 
+        const visitorByAuthorHash = new Map<
+          string,
+          {
+            visitorId: string;
+            ipHash: string | null;
+            ipHint: string | null;
+            deviceBrowser: string | null;
+          }
+        >();
+        for (const sv of visitorSessionsRes.visitors) {
+          const hash = (sv.author_key_hash || '').trim().toLowerCase();
+          if (hash && !visitorByAuthorHash.has(hash)) {
+            visitorByAuthorHash.set(hash, {
+              visitorId: sv.visitor_id,
+              ipHash: sv.ip_hash,
+              ipHint: sv.ip_hint,
+              deviceBrowser: sv.device_browser,
+            });
+          }
+        }
+
+        const activeBanByVisitor = new Map<string, (typeof bansRes.bans)[number]>();
+        const activeBanByIp = new Map<string, (typeof bansRes.bans)[number]>();
+        for (const b of bansRes.bans) {
+          if (!b.is_active) continue;
+          if (b.visitor_id && !activeBanByVisitor.has(b.visitor_id)) {
+            activeBanByVisitor.set(b.visitor_id, b);
+          }
+          if (b.ip_hash && !activeBanByIp.has(b.ip_hash)) {
+            activeBanByIp.set(b.ip_hash, b);
+          }
+        }
+
         const nowMs = Date.now();
         const posts = postsRaw.map((p) => {
           const mod = postModMap.get(p.id);
           const isExpired = Boolean(p.hasExpiry && p.expiresAt && new Date(p.expiresAt).getTime() <= nowMs);
+          const vis = p.authorKeyHash
+            ? visitorByAuthorHash.get(p.authorKeyHash.trim().toLowerCase())
+            : undefined;
+          const activeBan = vis
+            ? activeBanByVisitor.get(vis.visitorId) ||
+              (vis.ipHash ? activeBanByIp.get(vis.ipHash) : undefined) ||
+              null
+            : null;
           return {
             ...p,
+            authorVisitorId: vis?.visitorId || null,
+            authorIpHash: vis?.ipHash || null,
+            authorIpHint: vis?.ipHint || null,
+            authorDeviceBrowser: vis?.deviceBrowser || null,
+            authorActiveBan: activeBan
+              ? {
+                  id: activeBan.id,
+                  banType: activeBan.ban_type,
+                  banScope: activeBan.ban_scope,
+                  reason: activeBan.reason,
+                  expiresAt: activeBan.expires_at,
+                }
+              : null,
             originalContent: p.content,
             content: mod?.edited_content ?? p.content,
             isEdited: p.isEdited || (mod?.edited_content !== null && mod?.edited_content !== undefined),
@@ -1602,11 +1660,20 @@ export async function handleApiRequest(
       // 4. Anonymous Visitors Registry
       // -----------------------------------------------------------------------
       if (route === '/api/admin/visitors' && method === 'GET') {
-        const [supaVisRes, fsVisitors, bansRes] = await Promise.all([
+        const [supaVisRes, fsVisitors, bansRes, postsRaw] = await Promise.all([
           listVisitorSessions(250),
           listFirestoreVisitorsRest(),
           listVisitorBans(300),
+          listFirestorePostsRest(),
         ]);
+
+        const postsCountByAuthorHash = new Map<string, number>();
+        for (const p of postsRaw) {
+          const h = (p.authorKeyHash || '').trim().toLowerCase();
+          if (h && p.status !== 'removed') {
+            postsCountByAuthorHash.set(h, (postsCountByAuthorHash.get(h) || 0) + 1);
+          }
+        }
 
         const activeBanByVisitor = new Map<string, (typeof bansRes.bans)[number]>();
         const activeBanByIp = new Map<string, (typeof bansRes.bans)[number]>();
@@ -1624,6 +1691,7 @@ export async function handleApiRequest(
           string,
           {
             visitorId: string;
+            authorKeyHash: string | null;
             ipHint: string;
             ipHash: string | null;
             deviceBrowser: string;
@@ -1649,15 +1717,18 @@ export async function handleApiRequest(
             activeBanByVisitor.get(sv.visitor_id) ||
             (sv.ip_hash ? activeBanByIp.get(sv.ip_hash) : undefined) ||
             null;
+          const hash = (sv.author_key_hash || '').trim().toLowerCase() || null;
+          const firestorePostsCount = hash ? postsCountByAuthorHash.get(hash) || 0 : 0;
           merged.set(sv.visitor_id, {
             visitorId: sv.visitor_id,
+            authorKeyHash: hash,
             ipHint: sv.ip_hint || 'masked',
             ipHash: sv.ip_hash,
             deviceBrowser: sv.device_browser || 'Browser',
             firstSeen: sv.first_seen,
             lastSeen: sv.last_seen,
             maxSessionSec: sv.max_session_sec || 0,
-            postsCount: sv.posts_count || 0,
+            postsCount: Math.max(sv.posts_count || 0, firestorePostsCount),
             commentsCount: sv.comments_count || 0,
             isOnline: nowMs - new Date(sv.last_seen).getTime() <= 3 * 60 * 1000,
             activeBan: ban
@@ -1678,6 +1749,7 @@ export async function handleApiRequest(
           const lastIso = fv.lastSeen || new Date(0).toISOString();
           merged.set(fv.visitorId, {
             visitorId: fv.visitorId,
+            authorKeyHash: null,
             ipHint: 'legacy-session',
             ipHash: null,
             deviceBrowser: 'Web Visitor',
@@ -1706,6 +1778,7 @@ export async function handleApiRequest(
         sendJson(res, 200, {
           ok: true,
           schemaMissing: supaVisRes.schemaMissing,
+          dbError: supaVisRes.dbError,
           visitors,
         });
         return;

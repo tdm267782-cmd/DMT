@@ -1,7 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
+  Check,
   Clock,
+  Copy,
+  FileText,
   Globe,
   Info,
   Loader2,
@@ -26,7 +29,7 @@ import {
   type ConfirmDialogState,
 } from './AdminShared';
 
-interface QuickBanDraft {
+export interface QuickBanDraft {
   visitorId: string;
   ipHash: string;
   ipHint: string;
@@ -47,60 +50,24 @@ const DURATION_PRESETS: Array<{ value: QuickBanDraft['durationPreset']; label: s
   { value: 'custom', label: 'Custom (hours)' },
 ];
 
-export function AdminVisitorsManager({
-  visitors,
-  schemaMissing,
-  dbError,
-  loading,
-  onReload,
+export function AdminQuickBanModal({
+  draft,
+  onChange,
+  onClose,
+  onSuccess,
   onToast,
   onConfirm,
 }: {
-  visitors: AdminVisitorRecord[];
-  schemaMissing: boolean;
-  dbError?: string | null;
-  loading: boolean;
-  onReload: () => Promise<void> | void;
+  draft: QuickBanDraft | null;
+  onChange: (next: QuickBanDraft | null) => void;
+  onClose: () => void;
+  onSuccess: () => Promise<void> | void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
   onConfirm: (dialog: ConfirmDialogState) => void;
 }) {
-  const [search, setSearch] = useState('');
-  const [onlyOnline, setOnlyOnline] = useState(false);
-  const [draft, setDraft] = useState<QuickBanDraft | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return visitors.filter((v) => {
-      if (onlyOnline && !v.isOnline) return false;
-      if (!q) return true;
-      return (
-        v.visitorId.toLowerCase().includes(q) ||
-        v.ipHint.toLowerCase().includes(q) ||
-        v.deviceBrowser.toLowerCase().includes(q)
-      );
-    });
-  }, [visitors, search, onlyOnline]);
-
-  function openBanModal(
-    v: AdminVisitorRecord,
-    banType: 'kick' | 'temporary' | 'permanent',
-    banScope: 'kick' | 'visitor' | 'ip' | 'both'
-  ) {
-    setDraft({
-      visitorId: v.visitorId,
-      ipHash: v.ipHash || '',
-      ipHint: v.ipHint || '',
-      banType,
-      banScope,
-      durationPreset: '1440',
-      customHours: '12',
-      reason:
-        banType === 'kick'
-          ? 'Session disconnected by moderator'
-          : 'Community guidelines violation',
-    });
-  }
+  if (!draft) return null;
 
   async function submitModeration() {
     if (!draft) return;
@@ -129,8 +96,8 @@ export function AdminVisitorsManager({
             ? 'Visitor session revoked (kicked).'
             : `${draft.banType === 'permanent' ? 'Permanent' : 'Temporary'} ban applied.`
         );
-        setDraft(null);
-        await onReload();
+        onChange(null);
+        await onSuccess();
       } catch (err) {
         onToast('error', err instanceof Error ? err.message : 'Unable to apply restriction.');
       } finally {
@@ -153,6 +120,213 @@ export function AdminVisitorsManager({
     } else {
       await execute();
     }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl p-5 space-y-4">
+        <div className="flex items-start gap-2 text-sm font-semibold text-slate-100">
+          <UserX className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <span className="capitalize break-all">
+            {draft.banType} Action · {draft.visitorId}
+          </span>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div className="space-y-1">
+            <label className="text-slate-400 block">Action Type</label>
+            <select
+              value={draft.banType}
+              onChange={(e) => {
+                const nextType = e.target.value as QuickBanDraft['banType'];
+                onChange({
+                  ...draft,
+                  banType: nextType,
+                  banScope: nextType === 'kick' ? 'kick' : draft.banScope === 'kick' ? 'visitor' : draft.banScope,
+                  reason:
+                    nextType === 'kick'
+                      ? 'Session disconnected by moderator'
+                      : draft.reason === 'Session disconnected by moderator'
+                        ? 'Community guidelines violation'
+                        : draft.reason,
+                });
+              }}
+              className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
+            >
+              <option value="kick">Kick Active Session</option>
+              <option value="temporary">Temporary Ban</option>
+              <option value="permanent">Permanent Ban</option>
+            </select>
+          </div>
+
+          {draft.banType !== 'kick' && (
+            <div className="space-y-1">
+              <label className="text-slate-400 block">Restriction Scope</label>
+              <select
+                value={draft.banScope}
+                onChange={(e) =>
+                  onChange({ ...draft, banScope: e.target.value as QuickBanDraft['banScope'] })
+                }
+                className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
+              >
+                <option value="visitor">Anonymous Visitor Token Only</option>
+                {draft.ipHash && <option value="ip">IP Fingerprint Only ({draft.ipHint})</option>}
+                {draft.ipHash && <option value="both">Both Visitor Token & IP Fingerprint</option>}
+              </select>
+            </div>
+          )}
+
+          {draft.banType === 'temporary' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-slate-400 block">Duration</label>
+                <select
+                  value={draft.durationPreset}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      durationPreset: e.target.value as QuickBanDraft['durationPreset'],
+                    })
+                  }
+                  className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
+                >
+                  {DURATION_PRESETS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {draft.durationPreset === 'custom' && (
+                <div className="space-y-1">
+                  <label className="text-slate-400 block">Custom Hours</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={8760}
+                    value={draft.customHours}
+                    onChange={(e) => onChange({ ...draft, customHours: e.target.value })}
+                    className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-1">
+            <label className="text-slate-400 block">Moderation Reason</label>
+            <input
+              type="text"
+              value={draft.reason}
+              onChange={(e) => onChange({ ...draft, reason: e.target.value })}
+              maxLength={240}
+              className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={onClose}
+            className="px-3.5 py-2 rounded-lg text-xs text-slate-300 hover:bg-white/[0.06]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => void submitModeration()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
+          >
+            {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>Confirm</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AdminVisitorsManager({
+  visitors,
+  schemaMissing,
+  dbError,
+  loading,
+  initialSearch,
+  onClearInitialSearch,
+  onViewUserPosts,
+  onReload,
+  onToast,
+  onConfirm,
+}: {
+  visitors: AdminVisitorRecord[];
+  schemaMissing: boolean;
+  dbError?: string | null;
+  loading: boolean;
+  initialSearch?: string;
+  onClearInitialSearch?: () => void;
+  onViewUserPosts?: (userQuery: string) => void;
+  onReload: () => Promise<void> | void;
+  onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
+  onConfirm: (dialog: ConfirmDialogState) => void;
+}) {
+  const [search, setSearch] = useState(initialSearch || '');
+  const [onlyOnline, setOnlyOnline] = useState(false);
+  const [draft, setDraft] = useState<QuickBanDraft | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSearch !== undefined) {
+      setSearch(initialSearch);
+    }
+  }, [initialSearch]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return visitors.filter((v) => {
+      if (onlyOnline && !v.isOnline) return false;
+      if (!q) return true;
+      return (
+        v.visitorId.toLowerCase().includes(q) ||
+        (v.authorKeyHash || '').toLowerCase().includes(q) ||
+        v.ipHint.toLowerCase().includes(q) ||
+        v.deviceBrowser.toLowerCase().includes(q)
+      );
+    });
+  }, [visitors, search, onlyOnline]);
+
+  function openBanModal(
+    v: AdminVisitorRecord,
+    banType: 'kick' | 'temporary' | 'permanent',
+    banScope: 'kick' | 'visitor' | 'ip' | 'both'
+  ) {
+    setDraft({
+      visitorId: v.visitorId,
+      ipHash: v.ipHash || '',
+      ipHint: v.ipHint || '',
+      banType,
+      banScope,
+      durationPreset: '1440',
+      customHours: '12',
+      reason:
+        banType === 'kick'
+          ? 'Session disconnected by moderator'
+          : 'Community guidelines violation',
+    });
+  }
+
+  function handleCopyVisitorId(id: string) {
+    void navigator.clipboard?.writeText(id).then(() => {
+      setCopiedId(id);
+      onToast('info', `Copied User ID ${id}`);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+    });
   }
 
   if (loading && visitors.length === 0) {
@@ -183,19 +357,22 @@ export function AdminVisitorsManager({
         )
       )}
 
-      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[220px]">
+      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-0">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search visitor ID, IP hint, or browser..."
+            onChange={(e) => {
+              setSearch(e.target.value);
+              if (!e.target.value && onClearInitialSearch) onClearInitialSearch();
+            }}
+            placeholder="Search visitor ID (dm_vis_...), author key, IP hint, or browser..."
             className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
           />
         </div>
 
-        <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+        <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
           <input
             type="checkbox"
             checked={onlyOnline}
@@ -214,12 +391,25 @@ export function AdminVisitorsManager({
       ) : (
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] divide-y divide-white/[0.06]">
           {filtered.map((v) => (
-            <div key={v.visitorId} className="p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0 flex-1">
+            <div key={v.visitorId} className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-1.5 min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-mono-tabular font-semibold text-slate-100">
+                  <span className="font-mono-tabular font-semibold text-slate-100 break-all">
                     {v.visitorId}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyVisitorId(v.visitorId)}
+                    className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-slate-400 hover:text-white shrink-0"
+                    title="Copy exact User ID"
+                    aria-label={`Copy User ID ${v.visitorId}`}
+                  >
+                    {copiedId === v.visitorId ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                  </button>
                   {v.isOnline && (
                     <span className="text-[10px] font-semibold uppercase text-emerald-400">
                       Online
@@ -242,7 +432,18 @@ export function AdminVisitorsManager({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 w-full lg:w-auto pt-2 lg:pt-0 border-t border-white/[0.06] lg:border-0 shrink-0">
+                {onViewUserPosts && (
+                  <button
+                    type="button"
+                    onClick={() => onViewUserPosts(v.visitorId)}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-xs font-medium inline-flex items-center gap-1"
+                    title="View all posts by this visitor"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Posts</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => openBanModal(v, 'kick', 'kick')}
@@ -284,110 +485,14 @@ export function AdminVisitorsManager({
         </div>
       )}
 
-      {/* Action Modal */}
-      {draft && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-        >
-          <div className="w-full max-w-md rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl p-5 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <UserX className="w-4 h-4 text-rose-400" />
-              <span className="capitalize">
-                {draft.banType} Action · {draft.visitorId}
-              </span>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              {draft.banType !== 'kick' && (
-                <div className="space-y-1">
-                  <label className="text-slate-400 block">Restriction Scope</label>
-                  <select
-                    value={draft.banScope}
-                    onChange={(e) =>
-                      setDraft({ ...draft, banScope: e.target.value as QuickBanDraft['banScope'] })
-                    }
-                    className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
-                  >
-                    <option value="visitor">Anonymous Visitor Token Only</option>
-                    {draft.ipHash && <option value="ip">IP Fingerprint Only ({draft.ipHint})</option>}
-                    {draft.ipHash && <option value="both">Both Visitor Token & IP Fingerprint</option>}
-                  </select>
-                </div>
-              )}
-
-              {draft.banType === 'temporary' && (
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-slate-400 block">Duration</label>
-                    <select
-                      value={draft.durationPreset}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          durationPreset: e.target.value as QuickBanDraft['durationPreset'],
-                        })
-                      }
-                      className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
-                    >
-                      {DURATION_PRESETS.map((p) => (
-                        <option key={p.value} value={p.value}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {draft.durationPreset === 'custom' && (
-                    <div className="space-y-1">
-                      <label className="text-slate-400 block">Custom Hours</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={8760}
-                        value={draft.customHours}
-                        onChange={(e) => setDraft({ ...draft, customHours: e.target.value })}
-                        className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-200"
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <label className="text-slate-400 block">Moderation Reason</label>
-                <input
-                  type="text"
-                  value={draft.reason}
-                  onChange={(e) => setDraft({ ...draft, reason: e.target.value })}
-                  maxLength={240}
-                  className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => setDraft(null)}
-                className="px-3.5 py-2 rounded-lg text-xs text-slate-300 hover:bg-white/[0.06]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void submitModeration()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
-              >
-                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Confirm</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AdminQuickBanModal
+        draft={draft}
+        onChange={setDraft}
+        onClose={() => setDraft(null)}
+        onSuccess={onReload}
+        onToast={onToast}
+        onConfirm={onConfirm}
+      />
     </div>
   );
 }
@@ -581,7 +686,7 @@ export function AdminBansManager({
       </form>
 
       {/* Filter Tabs */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {(['active', 'expired', 'all'] as const).map((tab) => (
           <button
             key={tab}
@@ -611,7 +716,7 @@ export function AdminBansManager({
               : false;
             const active = ban.is_active && !ban.revoked_at && !expiredByTime;
             return (
-              <div key={ban.id} className="p-4 flex flex-wrap items-start justify-between gap-3">
+              <div key={ban.id} className="p-3 sm:p-4 flex flex-col md:flex-row md:items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-semibold text-slate-100 capitalize">
@@ -625,7 +730,7 @@ export function AdminBansManager({
                       {active ? 'Active' : ban.revoked_at ? 'Revoked' : 'Expired'}
                     </span>
                     {ban.visitor_id && (
-                      <span className="font-mono-tabular text-[11px] text-slate-300">
+                      <span className="font-mono-tabular text-[11px] text-slate-300 break-all">
                         {ban.visitor_id}
                       </span>
                     )}
@@ -635,7 +740,7 @@ export function AdminBansManager({
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-slate-300">{ban.reason}</p>
+                  <p className="text-xs text-slate-300 break-words">{ban.reason}</p>
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-slate-400">
                     <span>Created: {formatAdminDate(ban.created_at)}</span>
                     <span>
@@ -645,13 +750,13 @@ export function AdminBansManager({
                 </div>
 
                 {active && (
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 w-full md:w-auto pt-2 md:pt-0 border-t border-white/[0.06] md:border-0 shrink-0">
                     {ban.ban_type === 'temporary' && (
                       <>
                         <button
                           type="button"
                           onClick={() => void handleManageBan(ban.id, 'extend', 1440)}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
                         >
                           <Plus className="w-3 h-3 text-blue-400" />
                           <span>+24h</span>
@@ -659,7 +764,7 @@ export function AdminBansManager({
                         <button
                           type="button"
                           onClick={() => void handleManageBan(ban.id, 'shorten', 60)}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-200 inline-flex items-center gap-1"
                         >
                           <Minus className="w-3 h-3 text-amber-400" />
                           <span>-1h</span>
@@ -678,7 +783,7 @@ export function AdminBansManager({
                           onConfirm: () => handleManageBan(ban.id, 'unban'),
                         })
                       }
-                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold inline-flex items-center gap-1"
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold inline-flex items-center gap-1"
                     >
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>Unban</span>

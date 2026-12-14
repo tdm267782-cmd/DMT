@@ -97,14 +97,14 @@ export function AdminReportsManager({
         </span>
       </div>
 
-      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3 sm:p-3.5 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2.5 sm:gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {(['pending', 'reviewed', 'dismissed', 'action_taken', 'all'] as const).map((tab) => (
             <button
               key={tab}
               type="button"
               onClick={() => setFilter(tab)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold capitalize ${
                 filter === tab
                   ? 'bg-blue-600 text-white'
                   : 'bg-[#090D16] border border-white/10 text-slate-300 hover:text-white'
@@ -115,7 +115,7 @@ export function AdminReportsManager({
           ))}
         </div>
 
-        <div className="relative min-w-[220px] flex-1 max-w-xs">
+        <div className="relative min-w-0 sm:min-w-[220px] flex-1 sm:max-w-xs">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
@@ -135,8 +135,8 @@ export function AdminReportsManager({
       ) : (
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] divide-y divide-white/[0.06]">
           {filtered.map((r) => (
-            <div key={r.id} className="p-4 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-3">
+            <div key={r.id} className="p-3 sm:p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-3">
                 <div className="space-y-1 min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <Flag className="w-3.5 h-3.5 text-rose-400" />
@@ -169,10 +169,10 @@ export function AdminReportsManager({
                   )}
 
                   {r.details && (
-                    <p className="text-xs text-slate-400">Reporter note: {r.details}</p>
+                    <p className="text-xs text-slate-400 break-words">Reporter note: {r.details}</p>
                   )}
 
-                  <div className="text-[11px] font-mono-tabular text-slate-500">
+                  <div className="text-[11px] font-mono-tabular text-slate-500 break-all">
                     Post ID: {r.postId} · Target ID: {r.targetId}
                   </div>
                 </div>
@@ -180,46 +180,48 @@ export function AdminReportsManager({
                 <button
                   type="button"
                   onClick={() => onJumpSection(r.targetType === 'comment' ? 'comments' : 'posts')}
-                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-blue-300 whitespace-nowrap"
+                  className="self-start px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-blue-300 whitespace-nowrap"
                 >
                   Open {r.targetType === 'comment' ? 'Comments' : 'Posts'}
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
                 <input
                   type="text"
                   value={notes[r.id] ?? r.moderationNote ?? ''}
                   onChange={(e) => setNotes((prev) => ({ ...prev, [r.id]: e.target.value }))}
                   placeholder="Optional moderator note..."
-                  className="flex-1 min-w-[200px] h-8 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 placeholder:text-slate-500"
+                  className="flex-1 min-w-0 sm:min-w-[200px] h-9 sm:h-8 rounded-lg bg-[#090D16] border border-white/10 px-3 text-xs text-slate-200 placeholder:text-slate-500"
                 />
-                <button
-                  type="button"
-                  disabled={busyId === r.id}
-                  onClick={() => void handleStatusChange(r, 'reviewed')}
-                  className="px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-xs font-medium inline-flex items-center gap-1"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Reviewed</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busyId === r.id}
-                  onClick={() => void handleStatusChange(r, 'action_taken')}
-                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-medium"
-                >
-                  Action Taken
-                </button>
-                <button
-                  type="button"
-                  disabled={busyId === r.id}
-                  onClick={() => void handleStatusChange(r, 'dismissed')}
-                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 text-xs font-medium inline-flex items-center gap-1"
-                >
-                  <XCircle className="w-3.5 h-3.5" />
-                  <span>Dismiss</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busyId === r.id}
+                    onClick={() => void handleStatusChange(r, 'reviewed')}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Reviewed</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === r.id}
+                    onClick={() => void handleStatusChange(r, 'action_taken')}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-medium"
+                  >
+                    Action Taken
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === r.id}
+                    onClick={() => void handleStatusChange(r, 'dismissed')}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Dismiss</span>
+                  </button>
+                </div>
               </div>
             </div>
           ))}
@@ -391,7 +393,7 @@ export function AdminAnalyticsPanel({
           </div>
         </div>
 
-        <div className="h-36 flex items-end gap-1 pt-2">
+        <div className="h-36 flex items-end gap-[2px] sm:gap-1 pt-2">
           {a.dailySeries.slice(-30).map((day) => {
             const postPct = Math.max(day.posts > 0 ? 6 : 2, Math.round((day.posts / maxDaily) * 100));
             const likePct = Math.max(day.likes > 0 ? 6 : 2, Math.round((day.likes / maxDaily) * 100));
@@ -413,7 +415,7 @@ export function AdminAnalyticsPanel({
             );
           })}
         </div>
-        <div className="flex items-center justify-between text-[10px] font-mono-tabular text-slate-500">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular text-slate-500">
           <span>{a.dailySeries[Math.max(0, a.dailySeries.length - 30)]?.date}</span>
           <span>Likes last 30d: {a.likesLastMonth}</span>
           <span>{a.dailySeries[a.dailySeries.length - 1]?.date}</span>
@@ -421,8 +423,8 @@ export function AdminAnalyticsPanel({
       </section>
 
       {/* 24-Hour Distribution */}
-      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-4 space-y-3">
-        <div className="flex items-center justify-between text-xs">
+      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-3.5 sm:p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-semibold uppercase tracking-wider text-slate-300">
             24-Hour Activity Distribution
           </span>
@@ -431,7 +433,7 @@ export function AdminAnalyticsPanel({
           </span>
         </div>
 
-        <div className="h-28 flex items-end gap-1">
+        <div className="h-28 flex items-end gap-[2px] sm:gap-1">
           {a.hourlyActivity.map((count, hour) => {
             const pct = Math.max(4, Math.round((count / maxHour) * 100));
             const isPeak = a.peakActiveHour === hour && count > 0;

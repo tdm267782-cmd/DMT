@@ -242,11 +242,12 @@ export async function validateContentOnServer(params: {
   isReply?: boolean;
 }): Promise<{ sanitized: string; topics: string[] }> {
   const visitorId = getOrCreateVisitorId();
+  const authorKeyHash = await getAuthorKeyHash().catch(() => '');
   const res = await fetch('/api/content/validate', {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...params, visitorId }),
+    body: JSON.stringify({ ...params, visitorId, authorKeyHash }),
   });
   const data = await parseJsonSafely<{
     ok?: boolean;

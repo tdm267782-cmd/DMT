@@ -1226,21 +1226,21 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   : 'text-zinc-600 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020]'
               }`}
             >
-              <span className="inline-flex items-center gap-2">
+              <span>Notifications</span>
+              <span className="inline-flex items-center gap-2 shrink-0">
+                {unreadNotifCount > 0 && (
+                  <span
+                    className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold font-mono-tabular inline-flex items-center justify-center ${
+                      !postId && activeTab === 'notifications'
+                        ? 'bg-white text-[#B91C1C]'
+                        : 'bg-[#B91C1C] text-white'
+                    }`}
+                  >
+                    {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                  </span>
+                )}
                 <Bell className="w-4 h-4 shrink-0" />
-                <span>Notifications</span>
               </span>
-              {unreadNotifCount > 0 && (
-                <span
-                  className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold font-mono-tabular inline-flex items-center justify-center ${
-                    !postId && activeTab === 'notifications'
-                      ? 'bg-white text-[#B91C1C]'
-                      : 'bg-[#B91C1C] text-white'
-                  }`}
-                >
-                  {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
-                </span>
-              )}
             </button>
           </div>
         </aside>
@@ -1370,7 +1370,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   <div
                     role="tablist"
                     aria-label="Filter home feed"
-                    className="flex items-center gap-1 overflow-x-auto p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08]"
+                    className="flex flex-wrap items-center gap-1.5 sm:gap-1 p-1.5 sm:p-1 rounded-xl bg-zinc-200/80 dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08]"
                   >
                     {HOME_FILTERS.map((filter) => {
                       const Icon = filter.icon;
@@ -1382,7 +1382,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                           role="tab"
                           aria-selected={active}
                           onClick={() => setHomeSort(filter.id)}
-                          className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                          className={`flex-auto sm:flex-initial justify-center min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                             active
                               ? 'bg-[#B91C1C] text-white shadow-sm'
                               : 'text-zinc-600 dark:text-[#A1A1AA] hover:text-zinc-900 dark:hover:text-white'
