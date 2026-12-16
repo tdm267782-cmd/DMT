@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Check,
   ExternalLink,
+  Eye,
   Flag,
   ImageOff,
   Loader2,
@@ -24,9 +25,15 @@ import {
   ensureVoterId,
   fetchUserReaction,
   getReadableErrorMessage,
+  recordPostViewOnServer,
   togglePostReaction,
   validateContentOnServer,
 } from '../lib/api';
+import {
+  computeLegacyBaselineViews,
+  formatCompactViews,
+  resolveTotalPostViews,
+} from '../lib/viewsAndSchedule';
 import { CommentSection } from './CommentSection';
 import { triggerInteractionWebPush } from '../lib/notifications';
 import { HeartLikeButton } from './HeartLikeButton';
@@ -78,10 +85,91 @@ export function PostCard({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [manageError, setManageError] = useState<string | null>(null);
+  const [localViewsOverride, setLocalViewsOverride] = useState<number | null>(null);
+
+  const articleRef = useRef<HTMLElement | null>(null);
+  const postRef = useRef(post);
+  postRef.current = post;
+  const onPostUpdatedRef = useRef(onPostUpdated);
+  onPostUpdatedRef.current = onPostUpdated;
+  const viewRecordedForIdRef = useRef<string | null>(null);
+
+  const baseViews = post.viewsCount ?? computeLegacyBaselineViews(post);
+  const displayViews = Math.max(baseViews, localViewsOverride ?? 0) + (post.fakeViewsOffset || 0);
+  const displayLikes = Math.max(0, post.likesCount + (post.fakeLikesOffset || 0));
+  const displayDislikes = Math.max(0, post.dislikesCount + (post.fakeDislikesOffset || 0));
+  const showViewsCounter = settings.enableViews !== false && !post.viewsHidden;
 
   useEffect(() => {
     setEditText(post.content);
   }, [post.content]);
+
+  useEffect(() => {
+    setLocalViewsOverride(null);
+  }, [post.id]);
+
+  useEffect(() => {
+    const el = articleRef.current;
+    if (!el || viewRecordedForIdRef.current === post.id) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const triggerView = () => {
+      if (cancelled || viewRecordedForIdRef.current === post.id) return;
+      viewRecordedForIdRef.current = post.id;
+      void recordPostViewOnServer(post.id).then((res) => {
+        if (cancelled || !res) return;
+        const latestPost = postRef.current;
+        if (latestPost.id !== post.id) return;
+        const resolved = resolveTotalPostViews(latestPost, res.trackedViews);
+        const optimisticMin =
+          (latestPost.viewsCount ?? computeLegacyBaselineViews(latestPost)) + (res.recorded ? 1 : 0);
+        const nextViews = Math.max(resolved, optimisticMin);
+        setLocalViewsOverride(nextViews);
+        if (nextViews !== latestPost.viewsCount) {
+          onPostUpdatedRef.current({
+            ...latestPost,
+            viewsCount: nextViews,
+          });
+        }
+      });
+    };
+
+    if (typeof IntersectionObserver === 'undefined') {
+      timer = setTimeout(triggerView, 350);
+      return () => {
+        cancelled = true;
+        if (timer) clearTimeout(timer);
+      };
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry?.isIntersecting) {
+          if (!timer) {
+            timer = setTimeout(() => {
+              timer = null;
+              triggerView();
+              observer.disconnect();
+            }, 350);
+          }
+        } else if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      },
+      { threshold: 0.45 }
+    );
+
+    observer.observe(el);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [post.id]);
 
   useEffect(() => {
     if (!voterId) return;
@@ -217,7 +305,10 @@ export function PostCard({
   }
 
   return (
-    <article className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-[#B91C1C]/40 transition-colors shadow-sm dark:shadow-[0_12px_28px_-16px_rgba(0,0,0,0.85)] overflow-hidden">
+    <article
+      ref={articleRef}
+      className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-[#B91C1C]/40 transition-colors shadow-sm dark:shadow-[0_12px_28px_-16px_rgba(0,0,0,0.85)] overflow-hidden"
+    >
       <div className="p-4 sm:p-5 space-y-3.5">
         {/* Header Metadata */}
         <div className="flex items-start justify-between gap-3">
@@ -470,10 +561,21 @@ export function PostCard({
         {/* Social Interactions Bar */}
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-100 dark:border-white/[0.06]">
           <div className="flex items-center gap-1 sm:gap-2">
+            {showViewsCounter && (
+              <div
+                className="min-h-[44px] sm:min-h-[38px] px-2 inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] select-none whitespace-nowrap shrink-0"
+                title={`${displayViews.toLocaleString()} unique view${displayViews === 1 ? '' : 's'}`}
+                aria-label={`${displayViews} view${displayViews === 1 ? '' : 's'}`}
+              >
+                <Eye className="w-4 h-4 shrink-0" />
+                <span className="font-mono-tabular">{formatCompactViews(displayViews)}</span>
+              </div>
+            )}
+
             {settings.enableLikes && (
               <HeartLikeButton
                 isLiked={userReaction === 'like'}
-                count={post.likesCount}
+                count={displayLikes}
                 disabled={reacting || !settings.enableNewVisitorInteractions}
                 onClick={() => handleReaction('like')}
               />
@@ -482,7 +584,7 @@ export function PostCard({
             {settings.enableDislikes && (
               <DislikeFingerButton
                 isDisliked={userReaction === 'dislike'}
-                count={post.dislikesCount}
+                count={displayDislikes}
                 disabled={reacting || !settings.enableNewVisitorInteractions}
                 onTriggerDislike={() => handleReaction('dislike')}
               />

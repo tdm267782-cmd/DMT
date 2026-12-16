@@ -340,7 +340,7 @@ export function AdminSettingsPanel({
       label: 'Admin Control Center SQL Migration',
       ok: Boolean(diag?.schemaReady),
       detail: diag?.schemaReady
-        ? 'All 10 control, moderation, ban, report, push, and audit tables verified.'
+        ? 'All 11 control, moderation, view-tracking, ban, report, push, and audit tables verified.'
         : !diag?.supabaseServiceConfigured
           ? 'Fix SUPABASE_SERVICE_ROLE_KEY connection above first so the server can verify your tables.'
           : missingList

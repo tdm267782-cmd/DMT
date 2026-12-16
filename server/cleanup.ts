@@ -1,5 +1,6 @@
 import { deleteSupabaseImages } from './supabase.ts';
 import { getFirebaseAdminApp, loadFirebaseConfig } from './security.ts';
+import { deletePostViewsForPostIds } from './supabaseAdmin.ts';
 
 export interface CleanupResult {
   ranAt: string;
@@ -62,6 +63,7 @@ export async function runExpiredPostsCleanup(): Promise<CleanupResult> {
     let reactionsDeleted = 0;
     let reportsDeleted = 0;
     const keysToDelete: string[] = [];
+    const deletedPostIds: string[] = [];
 
     for (const postDoc of expiredSnap.docs) {
       const data = postDoc.data();
@@ -121,7 +123,12 @@ export async function runExpiredPostsCleanup(): Promise<CleanupResult> {
       }
 
       await postDoc.ref.delete();
+      deletedPostIds.push(postDoc.id);
       postsDeleted += 1;
+    }
+
+    if (deletedPostIds.length > 0) {
+      await deletePostViewsForPostIds(deletedPostIds);
     }
 
     let imagesDeleted = 0;

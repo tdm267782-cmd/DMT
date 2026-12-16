@@ -25,6 +25,13 @@ import {
   getOrCreateVisitorId,
 } from './identity';
 import { recordNewOwnPostBaseline, removeOwnPostBaseline } from './notifications';
+import {
+  computeLegacyBaselineViews,
+  isValidIanaTimeZone,
+  isValidScheduleTime,
+  normalizeScheduleDays,
+  resolveTotalPostViews,
+} from './viewsAndSchedule';
 import type {
   CommentItem,
   FeedSort,
@@ -46,6 +53,7 @@ export const EMPTY_MODERATION_OVERLAYS: ModerationOverlays = {
   pinnedPostIds: [],
   featuredPostIds: [],
   editedPosts: {},
+  postBoosts: {},
   hiddenCommentIds: [],
   deletedCommentIds: [],
 };
@@ -58,6 +66,7 @@ export const DEFAULT_MODERATION_SETTINGS: ModerationSettings = {
   enableReplies: true,
   enableLikes: true,
   enableDislikes: true,
+  enableViews: true,
   enableNotifications: true,
   enablePublicFeed: true,
   enableReporting: true,
@@ -70,9 +79,15 @@ export const DEFAULT_MODERATION_SETTINGS: ModerationSettings = {
 
 export const DEFAULT_SITE_CONFIG: SiteConfig = {
   maintenanceMode: false,
+  maintenanceSource: 'none',
   maintenanceMessage:
     'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
   maintenanceEta: null,
+  maintenanceScheduleEnabled: false,
+  maintenanceScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+  maintenanceScheduleStartTime: '00:00',
+  maintenanceScheduleEndTime: '06:00',
+  maintenanceScheduleTimezone: 'UTC',
   siteName: 'DARK MONASTALKS',
   siteSubtitle: 'SINCE 2026',
   logoUrl: '/assets/aistudio/logo.webp',
@@ -88,6 +103,7 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   enableReplies: true,
   enableLikes: true,
   enableDislikes: true,
+  enableViews: true,
   enableNotifications: true,
   enablePublicFeed: true,
   enableReporting: true,
@@ -139,6 +155,7 @@ function mapPostData(id: string, d: DocumentData): Post {
     likesCount: Number(d.likesCount || 0),
     dislikesCount: Number(d.dislikesCount || 0),
     commentsCount: Number(d.commentsCount || 0),
+    viewsCount: undefined,
     engagementScore: Number(d.engagementScore || 0),
     status: d.status === 'removed' ? 'removed' : 'active',
     createdAt: d.createdAt instanceof Timestamp ? d.createdAt.toDate() : new Date(),
@@ -852,11 +869,31 @@ function mapSiteConfigData(d: Record<string, unknown> | undefined): SiteConfig {
   if (!d) return { ...DEFAULT_SITE_CONFIG };
   return {
     maintenanceMode: Boolean(d.maintenanceMode),
+    maintenanceSource:
+      d.maintenanceSource === 'manual' || d.maintenanceSource === 'scheduled'
+        ? d.maintenanceSource
+        : Boolean(d.maintenanceMode)
+          ? 'manual'
+          : 'none',
     maintenanceMessage:
       typeof d.maintenanceMessage === 'string' && d.maintenanceMessage.trim()
         ? d.maintenanceMessage.trim()
         : DEFAULT_SITE_CONFIG.maintenanceMessage,
     maintenanceEta: typeof d.maintenanceEta === 'string' ? d.maintenanceEta : null,
+    maintenanceScheduleEnabled: Boolean(d.maintenanceScheduleEnabled),
+    maintenanceScheduleDays:
+      d.maintenanceScheduleDays !== undefined
+        ? normalizeScheduleDays(d.maintenanceScheduleDays)
+        : DEFAULT_SITE_CONFIG.maintenanceScheduleDays,
+    maintenanceScheduleStartTime: isValidScheduleTime(d.maintenanceScheduleStartTime)
+      ? d.maintenanceScheduleStartTime.trim()
+      : DEFAULT_SITE_CONFIG.maintenanceScheduleStartTime,
+    maintenanceScheduleEndTime: isValidScheduleTime(d.maintenanceScheduleEndTime)
+      ? d.maintenanceScheduleEndTime.trim()
+      : DEFAULT_SITE_CONFIG.maintenanceScheduleEndTime,
+    maintenanceScheduleTimezone: isValidIanaTimeZone(d.maintenanceScheduleTimezone)
+      ? d.maintenanceScheduleTimezone.trim()
+      : DEFAULT_SITE_CONFIG.maintenanceScheduleTimezone,
     siteName:
       typeof d.siteName === 'string' && d.siteName.trim()
         ? d.siteName.trim()
@@ -887,6 +924,7 @@ function mapSiteConfigData(d: Record<string, unknown> | undefined): SiteConfig {
     enableReplies: d.enableReplies === undefined ? true : Boolean(d.enableReplies),
     enableLikes: d.enableLikes === undefined ? true : Boolean(d.enableLikes),
     enableDislikes: d.enableDislikes === undefined ? true : Boolean(d.enableDislikes),
+    enableViews: d.enableViews === undefined ? true : Boolean(d.enableViews),
     enableNotifications:
       d.enableNotifications === undefined ? true : Boolean(d.enableNotifications),
     enablePublicFeed: d.enablePublicFeed === undefined ? true : Boolean(d.enablePublicFeed),
@@ -970,15 +1008,21 @@ export function applyModerationOverlaysToPosts(
   const deletedSet = new Set(overlays.deletedPostIds);
   const pinnedSet = new Set(overlays.pinnedPostIds);
   const featuredSet = new Set(overlays.featuredPostIds);
+  const boosts = overlays.postBoosts || {};
 
   return posts
     .filter((p) => !hiddenSet.has(p.id) && !deletedSet.has(p.id))
     .map((p) => {
       const edited = overlays.editedPosts[p.id];
+      const boost = boosts[p.id];
       return {
         ...p,
         isPinned: pinnedSet.has(p.id) || Boolean(p.isPinned),
         isFeatured: featuredSet.has(p.id),
+        fakeLikesOffset: Math.max(0, Number(boost?.likes || 0)),
+        fakeDislikesOffset: Math.max(0, Number(boost?.dislikes || 0)),
+        fakeViewsOffset: Math.max(0, Number(boost?.views || 0)),
+        viewsHidden: Boolean(boost?.viewsHidden),
         content: edited ? edited.content : p.content,
         isEdited: edited ? true : p.isEdited,
         editedAt: edited?.editedAt ? new Date(edited.editedAt) : p.editedAt,
@@ -1001,4 +1045,112 @@ export function applyModerationOverlaysToComments(
         : c
     );
 }
+
+// ---------------------------------------------------------------------------
+// Unique Post Views (1 Person = 1 View Only + Legacy Baseline Support)
+// ---------------------------------------------------------------------------
+const VIEWED_POSTS_STORAGE_KEY = 'dm_viewed_posts_v1';
+const viewedPostsSessionCache = new Set<string>();
+
+function loadLocalViewedSet(): Set<string> {
+  const set = new Set<string>(viewedPostsSessionCache);
+  try {
+    const raw = localStorage.getItem(VIEWED_POSTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          if (typeof id === 'string' && id) set.add(id);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return set;
+}
+
+function saveLocalViewedPost(postId: string): void {
+  viewedPostsSessionCache.add(postId);
+  try {
+    const existing = loadLocalViewedSet();
+    existing.add(postId);
+    const trimmed = Array.from(existing).slice(-500);
+    localStorage.setItem(VIEWED_POSTS_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function hasVisitorViewedPostLocally(postId: string): boolean {
+  return loadLocalViewedSet().has(postId);
+}
+
+export async function fetchPostTrackedViewCounts(
+  postIds: string[]
+): Promise<Record<string, number>> {
+  const uniqueIds = Array.from(
+    new Set(postIds.filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id)))
+  ).slice(0, 100);
+  if (uniqueIds.length === 0) return {};
+
+  try {
+    const res = await fetch('/api/posts/views', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ postIds: uniqueIds }),
+    });
+    if (!res.ok) return {};
+    const data = await parseJsonSafely<{ ok?: boolean; trackedCounts?: Record<string, number> }>(res);
+    return data?.ok && data.trackedCounts ? data.trackedCounts : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function hydratePostsWithViews(posts: Post[]): Promise<Post[]> {
+  if (posts.length === 0) return posts;
+  const trackedCounts = await fetchPostTrackedViewCounts(posts.map((p) => p.id));
+  return posts.map((post) => {
+    const tracked = Number(trackedCounts[post.id] || 0);
+    const total = resolveTotalPostViews(post, tracked);
+    return {
+      ...post,
+      viewsCount: Math.max(post.viewsCount ?? computeLegacyBaselineViews(post), total),
+    };
+  });
+}
+
+export async function recordPostViewOnServer(
+  postId: string
+): Promise<{ recorded: boolean; trackedViews: number } | null> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) return null;
+  if (hasVisitorViewedPostLocally(postId)) return null;
+
+  saveLocalViewedPost(postId);
+  try {
+    const visitorId = getOrCreateVisitorId();
+    const res = await fetch('/api/posts/view', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ postId, visitorId }),
+    });
+    if (!res.ok) return null;
+    const data = await parseJsonSafely<{
+      ok?: boolean;
+      recorded?: boolean;
+      trackedViews?: number;
+    }>(res);
+    if (!data?.ok) return null;
+    return {
+      recorded: Boolean(data.recorded),
+      trackedViews: Math.max(0, Number(data.trackedViews) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
 

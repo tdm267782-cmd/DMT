@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import {
   Bell,
+  CalendarDays,
   CheckCircle2,
+  Clock,
+  Globe,
   Loader2,
   Megaphone,
   Save,
   Send,
-  ShieldAlert,
   SlidersHorizontal,
   Trash2,
   Wrench,
@@ -18,6 +20,11 @@ import {
   sendAdminTestNotification,
   type AdminPushDiagnostics,
 } from '../../lib/adminApi';
+import {
+  DAY_OF_WEEK_LABELS,
+  isScheduledMaintenanceActive,
+  parseTimeToMinutes,
+} from '../../lib/viewsAndSchedule';
 import type { SiteConfig } from '../../types';
 import {
   AdminEmptyState,
@@ -393,6 +400,7 @@ export function AdminWebsiteControls({
       | 'enableReplies'
       | 'enableLikes'
       | 'enableDislikes'
+      | 'enableViews'
       | 'enableNotifications'
       | 'enableReporting'
       | 'enableNewVisitorInteractions'
@@ -408,6 +416,7 @@ export function AdminWebsiteControls({
     { key: 'enableReplies', label: 'Threaded Replies', desc: 'Allow replying to existing comments.' },
     { key: 'enableLikes', label: 'Likes Enabled', desc: 'Allow heart likes on posts.' },
     { key: 'enableDislikes', label: 'Dislikes Enabled', desc: 'Allow dislikes on posts.' },
+    { key: 'enableViews', label: 'Post Views Visible', desc: 'Show or hide post view counts across the public website.' },
     { key: 'enableNotifications', label: 'Web Push Notifications', desc: 'Dispatch push alerts and allow browser subscriptions.' },
     { key: 'enableReporting', label: 'Abuse Reporting', desc: 'Show report buttons and accept report submissions.' },
     { key: 'enableNewVisitorInteractions', label: 'Visitor Interactions', desc: 'Master gate for all new visitor posts, comments, and reactions.' },
@@ -659,6 +668,29 @@ function isoToLocalInput(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+const COMMON_SCHEDULE_TIMEZONES = [
+  'UTC',
+  'Asia/Kolkata',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Europe/London',
+  'Europe/Berlin',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Australia/Sydney',
+];
+
+function getDetectedBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
 export function AdminMaintenancePanel({
   controls,
   loading,
@@ -672,21 +704,77 @@ export function AdminMaintenancePanel({
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
   onConfirm: (dialog: ConfirmDialogState) => void;
 }) {
+  const browserTz = getDetectedBrowserTimeZone();
+
   const [enabled, setEnabled] = useState(Boolean(controls?.maintenanceMode));
   const [message, setMessage] = useState(controls?.maintenanceMessage || '');
   const [eta, setEta] = useState(isoToLocalInput(controls?.maintenanceEta));
+
+  const [scheduleEnabled, setScheduleEnabled] = useState(Boolean(controls?.maintenanceScheduleEnabled));
+  const [scheduleDays, setScheduleDays] = useState<number[]>(
+    controls?.maintenanceScheduleDays && controls.maintenanceScheduleDays.length > 0
+      ? controls.maintenanceScheduleDays
+      : [0, 1, 2, 3, 4, 5, 6]
+  );
+  const [scheduleStartTime, setScheduleStartTime] = useState(
+    controls?.maintenanceScheduleStartTime || '00:00'
+  );
+  const [scheduleEndTime, setScheduleEndTime] = useState(
+    controls?.maintenanceScheduleEndTime || '06:00'
+  );
+  const [scheduleTimezone, setScheduleTimezone] = useState(
+    controls?.maintenanceScheduleTimezone || browserTz
+  );
+
   const [saving, setSaving] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   useEffect(() => {
     if (controls) {
       setEnabled(controls.maintenanceMode);
       setMessage(controls.maintenanceMessage);
       setEta(isoToLocalInput(controls.maintenanceEta));
+      setScheduleEnabled(Boolean(controls.maintenanceScheduleEnabled));
+      setScheduleDays(
+        controls.maintenanceScheduleDays && controls.maintenanceScheduleDays.length > 0
+          ? controls.maintenanceScheduleDays
+          : [0, 1, 2, 3, 4, 5, 6]
+      );
+      setScheduleStartTime(controls.maintenanceScheduleStartTime || '00:00');
+      setScheduleEndTime(controls.maintenanceScheduleEndTime || '06:00');
+      setScheduleTimezone(controls.maintenanceScheduleTimezone || browserTz);
     }
-  }, [controls]);
+  }, [controls, browserTz]);
 
   if (loading && !controls) {
     return <AdminSkeletonBlock rows={4} />;
+  }
+
+  const startMin = parseTimeToMinutes(scheduleStartTime);
+  const endMin = parseTimeToMinutes(scheduleEndTime);
+  const isOvernightWindow = startMin !== null && endMin !== null && endMin < startMin;
+  const isInvalidSameTime = startMin !== null && endMin !== null && startMin === endMin;
+
+  const scheduleActiveNow = isScheduledMaintenanceActive({
+    maintenanceScheduleEnabled: scheduleEnabled,
+    maintenanceScheduleDays: scheduleDays,
+    maintenanceScheduleStartTime: scheduleStartTime,
+    maintenanceScheduleEndTime: scheduleEndTime,
+    maintenanceScheduleTimezone: scheduleTimezone,
+  });
+
+  const effectiveHiddenNow = enabled || scheduleActiveNow;
+
+  const timezoneChoices = Array.from(
+    new Set([browserTz, scheduleTimezone, ...COMMON_SCHEDULE_TIMEZONES].filter(Boolean))
+  );
+
+  function toggleDay(dayIdx: number) {
+    setScheduleDays((prev) =>
+      prev.includes(dayIdx)
+        ? prev.filter((d) => d !== dayIdx)
+        : [...prev, dayIdx].sort((a, b) => a - b)
+    );
   }
 
   async function persistMaintenance(nextEnabled: boolean) {
@@ -704,7 +792,9 @@ export function AdminMaintenancePanel({
       setEnabled(nextEnabled);
       onToast(
         'success',
-        nextEnabled ? 'Maintenance mode enabled for public visitors.' : 'Site restored online.'
+        nextEnabled
+          ? 'Maintenance mode enabled — public visitors now see a 404 Not Found error.'
+          : 'Manual maintenance disabled.'
       );
       await onSaved();
     } catch (err) {
@@ -714,17 +804,78 @@ export function AdminMaintenancePanel({
     }
   }
 
+  async function persistSchedule(e: React.FormEvent) {
+    e.preventDefault();
+    if (scheduleEnabled && scheduleDays.length === 0) {
+      onToast('error', 'Select at least one day of the week for the maintenance schedule.');
+      return;
+    }
+    if (scheduleEnabled && isInvalidSameTime) {
+      onToast('error', 'Start time and stop time cannot be identical.');
+      return;
+    }
+
+    setSavingSchedule(true);
+    try {
+      await saveAdminControls({
+        maintenanceScheduleEnabled: scheduleEnabled,
+        maintenanceScheduleDays: scheduleDays,
+        maintenanceScheduleStartTime: scheduleStartTime,
+        maintenanceScheduleEndTime: scheduleEndTime,
+        maintenanceScheduleTimezone: scheduleTimezone,
+      });
+      onToast(
+        'success',
+        scheduleEnabled
+          ? 'Maintenance schedule saved. Only this single active schedule applies.'
+          : 'Weekly maintenance schedule disabled.'
+      );
+      await onSaved();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to save maintenance schedule.');
+    } finally {
+      setSavingSchedule(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
+      {/* Effective Status Banner */}
+      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="space-y-0.5">
+          <div className="text-slate-400">Current Public Visitor Experience</div>
+          <div
+            className={`text-sm font-semibold flex items-center gap-2 ${
+              effectiveHiddenNow ? 'text-rose-400' : 'text-emerald-400'
+            }`}
+          >
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                effectiveHiddenNow ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'
+              }`}
+            />
+            {enabled
+              ? 'Offline Stealth 404 Active (Manual Override)'
+              : scheduleActiveNow
+                ? 'Offline Stealth 404 Active (Scheduled Window)'
+                : 'Live & Publicly Accessible'}
+          </div>
+        </div>
+        <span className="text-[11px] font-mono-tabular text-slate-400">
+          Admin dashboard (/admin) always remains accessible
+        </span>
+      </section>
+
+      {/* Manual Override Control */}
       <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Wrench className="w-5 h-5 text-amber-400" />
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">Maintenance Mode Control</h3>
+              <h3 className="text-sm font-semibold text-slate-100">Manual Maintenance Mode</h3>
               <p className="text-xs text-slate-400">
-                Blocks public feed & write APIs cleanly while keeping{' '}
-                <code className="font-mono text-slate-200">/admin</code> unlocked.
+                Immediately disguises the public website as a nonexistent 404 error page and blocks
+                public write APIs while keeping <code className="font-mono text-slate-200">/admin</code> unlocked.
               </p>
             </div>
           </div>
@@ -735,11 +886,11 @@ export function AdminMaintenancePanel({
             onClick={() => {
               const target = !enabled;
               onConfirm({
-                title: target ? 'Enable Maintenance Mode?' : 'Disable Maintenance Mode?',
+                title: target ? 'Enable Maintenance Mode?' : 'Disable Manual Maintenance Mode?',
                 description: target
-                  ? 'All public visitors will immediately see the maintenance screen and all public writes will be blocked.'
-                  : 'Public visitors will immediately regain access to the feed and posting.',
-                confirmLabel: target ? 'Enable Maintenance' : 'Go Live Now',
+                  ? 'All public visitors will immediately see a generic 404 Page Not Found error (as if the site does not exist) and public writes will be blocked.'
+                  : 'Manual maintenance will turn off immediately (unless a scheduled window is currently active).',
+                confirmLabel: target ? 'Enable Stealth 404' : 'Turn Off Manual Mode',
                 tone: target ? 'danger' : 'primary',
                 onConfirm: () => persistMaintenance(target),
               });
@@ -750,23 +901,23 @@ export function AdminMaintenancePanel({
                 : 'bg-rose-600 hover:bg-rose-500 text-white'
             }`}
           >
-            {enabled ? 'Restore Site Online' : 'Enable Maintenance Mode'}
+            {enabled ? 'Turn Off Manual Mode' : 'Enable Maintenance Mode'}
           </button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="sm:col-span-2 space-y-1">
-            <label className="text-slate-400 block">Maintenance Message</label>
+            <label className="text-slate-400 block">Internal Note / Fallback Message</label>
             <textarea
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              rows={3}
+              rows={2}
               maxLength={400}
               className="w-full rounded-lg bg-[#090D16] border border-white/10 px-3 py-2 text-slate-100"
             />
           </div>
           <div className="space-y-1">
-            <label className="text-slate-400 block">Optional Estimated Return (ETA)</label>
+            <label className="text-slate-400 block">Internal Reopen Note (Optional)</label>
             <input
               type="datetime-local"
               value={eta}
@@ -779,33 +930,225 @@ export function AdminMaintenancePanel({
               onClick={() => void persistMaintenance(enabled)}
               className="mt-2 w-full h-9 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
             >
-              Save Message & ETA
+              Save Maintenance Notes
             </button>
           </div>
         </div>
       </section>
 
-      {/* Live Preview */}
-      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-5 space-y-3">
-        <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Public Maintenance Screen Preview
+      {/* Weekly Recurring Schedule (Strictly 1 Non-Overlapping Schedule) */}
+      <form
+        onSubmit={persistSchedule}
+        className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CalendarDays className="w-5 h-5 text-purple-400" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Scheduled Maintenance Window
+              </h3>
+              <p className="text-xs text-slate-400">
+                Automatically activates Stealth 404 maintenance on selected days. Strictly limited to
+                1 active schedule so windows never overlap.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={scheduleEnabled}
+            onClick={() => setScheduleEnabled((v) => !v)}
+            className="inline-flex items-center gap-2.5 text-xs font-semibold text-slate-200"
+          >
+            <span>{scheduleEnabled ? 'Schedule Active' : 'Schedule Off'}</span>
+            <span
+              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors ${
+                scheduleEnabled ? 'bg-purple-600' : 'bg-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 rounded-full bg-white transition ${
+                  scheduleEnabled ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </span>
+          </button>
         </div>
-        <div className="rounded-xl bg-[#090D16] border border-white/[0.08] p-6 max-w-md mx-auto text-center space-y-3">
-          <div className="text-sm font-bold tracking-wider text-slate-100">
-            {controls?.siteName || 'DARK MONASTALKS'}
+
+        {/* Days of Week Selector */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-400">Days of the Week</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setScheduleDays([0, 1, 2, 3, 4, 5, 6])}
+                className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-[11px]"
+              >
+                Every Day
+              </button>
+              <button
+                type="button"
+                onClick={() => setScheduleDays([1, 2, 3, 4, 5])}
+                className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-[11px]"
+              >
+                Weekdays
+              </button>
+              <button
+                type="button"
+                onClick={() => setScheduleDays([0, 6])}
+                className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-[11px]"
+              >
+                Weekends
+              </button>
+              <button
+                type="button"
+                onClick={() => setScheduleDays([])}
+                className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-slate-400 text-[11px]"
+              >
+                Clear
+              </button>
+            </div>
           </div>
-          <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-rose-400">
-            <ShieldAlert className="w-4 h-4" />
-            <span>Under Maintenance</span>
+
+          <div className="grid grid-cols-7 gap-1.5">
+            {DAY_OF_WEEK_LABELS.map((label, dayIdx) => {
+              const selected = scheduleDays.includes(dayIdx);
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => toggleDay(dayIdx)}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold border transition-colors ${
+                    selected
+                      ? 'bg-purple-600/25 border-purple-500/60 text-purple-200'
+                      : 'bg-[#090D16] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
           </div>
-          <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
-            {message || 'Dark Monastalks is temporarily down for scheduled maintenance.'}
+        </div>
+
+        {/* Time Range & Timezone */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="space-y-1">
+            <label className="text-slate-400 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-purple-400" />
+              <span>Start Time</span>
+            </label>
+            <input
+              type="time"
+              value={scheduleStartTime}
+              onChange={(e) => setScheduleStartTime(e.target.value || '00:00')}
+              className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100 font-mono-tabular"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-slate-400 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-blue-400" />
+              <span>Stop Time</span>
+            </label>
+            <input
+              type="time"
+              value={scheduleEndTime}
+              onChange={(e) => setScheduleEndTime(e.target.value || '06:00')}
+              className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100 font-mono-tabular"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-slate-400 flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 text-slate-400" />
+                <span>Timezone</span>
+              </label>
+              {scheduleTimezone !== browserTz && (
+                <button
+                  type="button"
+                  onClick={() => setScheduleTimezone(browserTz)}
+                  className="text-[11px] text-blue-400 hover:text-blue-300"
+                >
+                  Use {browserTz}
+                </button>
+              )}
+            </div>
+            <select
+              value={scheduleTimezone}
+              onChange={(e) => setScheduleTimezone(e.target.value)}
+              className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100"
+            >
+              {timezoneChoices.map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {isInvalidSameTime && scheduleEnabled && (
+          <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
+            Start time and stop time cannot be the same. Choose a distinct stop time.
+          </div>
+        )}
+
+        {isOvernightWindow && (
+          <div className="rounded-lg bg-blue-500/10 border border-blue-500/25 px-3 py-2 text-xs text-blue-200">
+            Overnight window detected: starts at {scheduleStartTime} on each selected day and stops
+            at {scheduleEndTime} the next morning ({scheduleTimezone}).
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <span className="text-[11px] text-slate-400">
+            {scheduleEnabled && scheduleDays.length > 0 && !isInvalidSameTime
+              ? `Runs ${scheduleDays.map((d) => DAY_OF_WEEK_LABELS[d]).join(', ')} · ${scheduleStartTime}–${scheduleEndTime} (${scheduleTimezone})`
+              : 'Schedule is currently disabled.'}
+          </span>
+          <button
+            type="submit"
+            disabled={savingSchedule || (scheduleEnabled && (scheduleDays.length === 0 || isInvalidSameTime))}
+            className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {savingSchedule ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            <span>Save Schedule</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Live Stealth 404 Preview */}
+      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Public Visitor View Preview (Stealth 404 Error)
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Visitors think the URL does not exist — no site branding shown
+          </span>
+        </div>
+        <div className="rounded-xl bg-[#0B0B0C] border border-zinc-800 p-6 max-w-md mx-auto space-y-3">
+          <div className="space-y-1">
+            <div className="text-[11px] font-mono-tabular uppercase tracking-widest text-zinc-500">
+              HTTP 404
+            </div>
+            <div className="text-lg font-semibold text-zinc-100">
+              This page doesn&apos;t exist
+            </div>
+          </div>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            The site or page you are looking for could not be found or is no longer available.
+            Check that you entered the correct web address and try again.
           </p>
-          {eta.trim() && (
-            <p className="text-[11px] font-mono-tabular text-slate-400">
-              Estimated return: {new Date(eta).toLocaleString()}
-            </p>
-          )}
+          <div className="pt-2 border-t border-zinc-800 flex items-center justify-between text-[11px] font-mono-tabular text-zinc-500">
+            <span>404: NOT_FOUND</span>
+            <span>ERR_RESOURCE_UNAVAILABLE</span>
+          </div>
         </div>
       </section>
     </div>

@@ -3,6 +3,7 @@ import {
   Ban,
   Bell,
   CheckCircle2,
+  Eye,
   FileText,
   Flag,
   Heart,
@@ -14,6 +15,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { AdminOverviewData } from '../../lib/adminApi';
+import { formatCompactViews } from '../../lib/viewsAndSchedule';
 import { AdminEmptyState, AdminSkeletonBlock, formatAdminDate } from './AdminShared';
 
 export type AdminSectionId =
@@ -68,6 +70,7 @@ export function AdminOverview({
     { label: 'Total Posts', value: stats.totalPosts, sub: `${stats.totalTextPosts} text · ${stats.totalImagePosts} image`, icon: FileText, accent: 'text-blue-400', target: 'posts' as const },
     { label: 'Text Posts', value: stats.totalTextPosts, sub: 'Permanent records', icon: FileText, accent: 'text-slate-300', target: 'posts' as const },
     { label: 'Image Posts', value: stats.totalImagePosts, sub: '30-day retention rule', icon: ImageIcon, accent: 'text-purple-400', target: 'posts' as const },
+    { label: 'Post Views', value: stats.totalViews ?? 0, sub: 'Unique per post', icon: Eye, accent: 'text-blue-400', target: 'posts' as const },
     { label: 'Comments & Replies', value: stats.totalCommentsAndReplies, sub: `${stats.totalComments} comments · ${stats.totalReplies} replies`, icon: MessageSquare, accent: 'text-blue-400', target: 'comments' as const },
     { label: 'Total Likes', value: stats.totalLikes, sub: 'Across visible posts', icon: Heart, accent: 'text-emerald-400', target: 'analytics' as const },
     { label: 'Total Dislikes', value: stats.totalDislikes, sub: 'Across visible posts', icon: ThumbsDown, accent: 'text-amber-400', target: 'posts' as const },
@@ -88,11 +91,16 @@ export function AdminOverview({
       ? diagnostics.missingTables.join(', ')
       : '';
 
+  const effectiveMaint = siteStatus.effectiveMaintenanceMode ?? siteStatus.maintenanceMode;
   const statusItems = [
     {
       label: 'Site Availability',
-      value: siteStatus.maintenanceMode ? 'Maintenance Mode' : 'Live & Online',
-      ok: !siteStatus.maintenanceMode,
+      value: effectiveMaint
+        ? siteStatus.maintenanceSource === 'scheduled'
+          ? 'Scheduled 404'
+          : 'Stealth 404 On'
+        : 'Live & Online',
+      ok: !effectiveMaint,
     },
     {
       label: 'Public Feed',
@@ -280,7 +288,7 @@ export function AdminOverview({
                     </p>
                   </div>
                   <div className="text-[11px] font-mono-tabular text-slate-400 shrink-0 whitespace-nowrap">
-                    {post.likesCount}L · {post.commentsCount}C
+                    {formatCompactViews(post.viewsCount ?? 0)}V · {post.likesCount}L · {post.commentsCount}C
                   </div>
                 </div>
               ))}
@@ -321,7 +329,7 @@ export function AdminOverview({
                     </p>
                   </div>
                   <div className="text-[11px] font-mono-tabular text-slate-400 shrink-0 whitespace-nowrap">
-                    {post.likesCount} likes · {post.commentsCount} cmts
+                    {formatCompactViews(post.viewsCount ?? 0)} views · {post.likesCount} likes · {post.commentsCount} cmts
                   </div>
                 </div>
               ))}

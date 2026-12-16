@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveTotalPostViews } from '../src/lib/viewsAndSchedule.ts';
 
 export interface FirebaseWebConfig {
   projectId: string;
@@ -427,6 +428,15 @@ export function computeAnalyticsFromCollections(params: {
     first_seen: string;
     max_session_sec: number;
   }>;
+  viewCountsMap?: Map<string, number>;
+  postModMap?: Map<
+    string,
+    {
+      is_deleted?: boolean;
+      fake_likes_offset?: number;
+      fake_views_offset?: number;
+    }
+  >;
   periodDays?: number;
 }) {
   const nowMs = Date.now();
@@ -445,6 +455,8 @@ export function computeAnalyticsFromCollections(params: {
   let likesLastMonth = 0;
   let likesInRange = 0;
   let commentsInRange = 0;
+  let totalViews = 0;
+  let viewsInRange = 0;
   const hourlyActivity = new Array<number>(24).fill(0);
   const dailyMap = new Map<string, { date: string; posts: number; likes: number; comments: number }>();
 
@@ -455,10 +467,16 @@ export function computeAnalyticsFromCollections(params: {
   }
 
   for (const post of params.posts) {
-    if (post.status === 'removed') continue;
+    const mod = params.postModMap?.get(post.id);
+    if (post.status === 'removed' || mod?.is_deleted) continue;
+    const fakeLikes = Math.max(0, Number(mod?.fake_likes_offset || 0));
+    const fakeViews = Math.max(0, Number(mod?.fake_views_offset || 0));
+    const postViews =
+      resolveTotalPostViews(post, params.viewCountsMap?.get(post.id) || 0) + fakeViews;
+    totalViews += postViews;
     const ts = new Date(post.createdAt).getTime();
     if (!Number.isFinite(ts)) continue;
-    const likes = Math.max(0, post.likesCount || 0);
+    const likes = Math.max(0, post.likesCount || 0) + fakeLikes;
     const comments = Math.max(0, post.commentsCount || 0);
 
     if (ts >= monthCutoffMs) {
@@ -477,6 +495,7 @@ export function computeAnalyticsFromCollections(params: {
       postsInRange += 1;
       likesInRange += likes;
       commentsInRange += comments;
+      viewsInRange += postViews;
       const dayKey = new Date(ts).toISOString().slice(0, 10);
       const bucket = dailyMap.get(dayKey);
       if (bucket) {
@@ -570,6 +589,8 @@ export function computeAnalyticsFromCollections(params: {
     likesLastMonth,
     likesInRange,
     commentsInRange,
+    totalViews,
+    viewsInRange,
     maxUserActiveSec,
     avgUserActiveSec,
     peakActiveHour,

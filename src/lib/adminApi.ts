@@ -64,6 +64,7 @@ export interface AdminOverviewData {
     totalCommentsAndReplies: number;
     totalLikes: number;
     totalDislikes: number;
+    totalViews: number;
     totalReports: number;
     pendingReports: number;
     totalSubscribers: number;
@@ -74,8 +75,12 @@ export interface AdminOverviewData {
   };
   siteStatus: {
     maintenanceMode: boolean;
+    effectiveMaintenanceMode?: boolean;
+    maintenanceSource?: 'manual' | 'scheduled' | 'none';
+    maintenanceScheduleEnabled?: boolean;
     enablePublicFeed: boolean;
     postingEnabled: boolean;
+    enableViews?: boolean;
     enableNotifications: boolean;
     announcementActive: boolean;
   };
@@ -130,6 +135,14 @@ export interface AdminPostRecord {
   likesCount: number;
   dislikesCount: number;
   commentsCount: number;
+  viewsCount?: number;
+  realLikesCount?: number;
+  realDislikesCount?: number;
+  realViewsCount?: number;
+  fakeLikesOffset?: number;
+  fakeDislikesOffset?: number;
+  fakeViewsOffset?: number;
+  viewsHidden?: boolean;
   engagementScore: number;
   status: 'active' | 'removed';
   createdAt: string;
@@ -215,6 +228,8 @@ export interface AdminAnalyticsResponse {
     likesLastMonth: number;
     likesInRange: number;
     commentsInRange: number;
+    totalViews: number;
+    viewsInRange: number;
     maxUserActiveSec: number;
     avgUserActiveSec: number;
     peakActiveHour: number | null;
@@ -347,9 +362,24 @@ export async function fetchAdminPostComments(
 export async function moderateAdminPosts(params: {
   postId?: string;
   postIds?: string[];
-  action: 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'edit' | 'delete';
+  action:
+    | 'hide'
+    | 'restore'
+    | 'pin'
+    | 'unpin'
+    | 'feature'
+    | 'unfeature'
+    | 'edit'
+    | 'delete'
+    | 'hide_views'
+    | 'reveal_views'
+    | 'set_engagement';
   editedContent?: string;
   moderationNote?: string;
+  fakeLikesOffset?: number;
+  fakeDislikesOffset?: number;
+  fakeViewsOffset?: number;
+  viewsHidden?: boolean;
 }): Promise<{ ok: boolean; updatedCount: number; imagesDeleted: number }> {
   return adminFetch('/api/admin/posts/moderate', {
     method: 'POST',

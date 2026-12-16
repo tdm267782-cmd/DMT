@@ -15,7 +15,6 @@ import {
   ArrowLeft,
   Ban,
   Bell,
-  Clock,
   EyeOff,
   Flame,
   Heart,
@@ -27,7 +26,6 @@ import {
   PenSquare,
   RefreshCw,
   Search,
-  ShieldAlert,
   Sparkles,
   Sun,
   TrendingUp,
@@ -57,6 +55,7 @@ import {
   fetchSinglePost,
   findUnavailablePostIds,
   heartbeatVisitorPresence,
+  hydratePostsWithViews,
 } from '../lib/api';
 import { getAuthorKeyHash, getOrCreateVisitorId } from '../lib/identity';
 import {
@@ -663,10 +662,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   ]);
 
   useEffect(() => {
-    if (siteConfig.siteName) {
+    if (siteConfig.maintenanceMode) {
+      document.title = '404 Not Found';
+    } else if (siteConfig.siteName) {
       document.title = siteConfig.siteName;
     }
-  }, [siteConfig.siteName]);
+  }, [siteConfig.maintenanceMode, siteConfig.siteName]);
 
   const moderationSettings: ModerationSettings = useMemo(
     () => ({
@@ -677,6 +678,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       enableReplies: siteConfig.enableReplies,
       enableLikes: siteConfig.enableLikes,
       enableDislikes: siteConfig.enableDislikes,
+      enableViews: siteConfig.enableViews,
       enableNotifications: siteConfig.enableNotifications,
       enablePublicFeed: siteConfig.enablePublicFeed,
       enableReporting: siteConfig.enableReporting,
@@ -694,7 +696,8 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setFeedError(null);
     try {
       const res = await fetchPostsPage({ sort: mode, pageSize: 12 });
-      setPosts(res.posts);
+      const hydrated = await hydratePostsWithViews(res.posts);
+      setPosts(hydrated);
       setLastDoc(res.lastDoc);
       setHasMore(res.hasMore);
     } catch {
@@ -709,7 +712,8 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     setLoadingMyPosts(true);
     try {
       const mine = await fetchMyPosts(hash);
-      setMyPosts(mine);
+      const hydrated = await hydratePostsWithViews(mine);
+      setMyPosts(hydrated);
     } catch {
       // keep existing local list if network momentarily fails
     } finally {
@@ -743,12 +747,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     let active = true;
     setSingleLoading(true);
     fetchSinglePost(postId)
-      .then((found) => {
-        if (active) {
-          setSinglePost(found);
-          if (!found) {
-            removeNotificationsForPost(postId);
-          }
+      .then(async (found) => {
+        if (!active) return;
+        if (found) {
+          const [hydrated] = await hydratePostsWithViews([found]);
+          if (active) setSinglePost(hydrated || found);
+        } else {
+          setSinglePost(null);
+          removeNotificationsForPost(postId);
         }
       })
       .catch(() => {
@@ -768,9 +774,10 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     try {
       const fetchSort: FeedSort = homeSort === 'relevant' ? 'newest' : homeSort;
       const res = await fetchPostsPage({ sort: fetchSort, lastDoc, pageSize: 12 });
+      const hydrated = await hydratePostsWithViews(res.posts);
       setPosts((prev) => {
         const seen = new Set(prev.map((p) => p.id));
-        return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
+        return [...prev, ...hydrated.filter((p) => !seen.has(p.id))];
       });
       setLastDoc(res.lastDoc);
       setHasMore(res.hasMore);
@@ -1037,49 +1044,26 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
 
   if (siteConfig.maintenanceMode) {
     return (
-      <div className="min-h-screen bg-[#F4F4F5] dark:bg-[#090909] text-zinc-900 dark:text-[#F5F5F5] flex flex-col items-center justify-center px-5 py-10">
-        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] shadow-xl overflow-hidden">
-          <div className="crimson-hairline" />
-          <div className="p-7 sm:p-8 text-center space-y-5">
-            <div className="flex justify-center">
-              <BrandLogo size="lg" logoUrl={siteConfig.logoUrl} alt={siteConfig.siteName} />
-            </div>
-            <div className="space-y-1">
-              <h1 className="font-display text-lg font-bold tracking-wider">
-                {siteConfig.siteName}
-              </h1>
-              {siteConfig.siteSubtitle && (
-                <p className="text-[11px] font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
-                  {siteConfig.siteSubtitle}
-                </p>
-              )}
-            </div>
-            <div className="rounded-xl bg-zinc-50 dark:bg-[#202020] border border-zinc-200 dark:border-white/[0.06] p-4 space-y-2.5">
-              <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#B91C1C] dark:text-[#EF4444]">
-                <ShieldAlert className="w-4 h-4" />
-                <span>Under Maintenance</span>
-              </div>
-              <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-wrap">
-                {siteConfig.maintenanceMessage}
-              </p>
-              {siteConfig.maintenanceEta && (
-                <div className="pt-1 flex items-center justify-center gap-1.5 text-xs font-mono-tabular text-zinc-500 dark:text-[#A1A1AA]">
-                  <Clock className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
-                  <span>Estimated return: {siteConfig.maintenanceEta}</span>
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:bg-zinc-100 dark:hover:bg-[#202020] transition-colors"
-            >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
-            </button>
+      <main className="min-h-screen bg-zinc-50 dark:bg-[#0B0B0C] text-zinc-900 dark:text-zinc-100 flex items-center justify-center px-6 py-12">
+        <div className="w-full max-w-md space-y-4">
+          <div className="space-y-1">
+            <p className="text-xs font-mono-tabular uppercase tracking-widest text-zinc-400 dark:text-zinc-500">
+              HTTP 404
+            </p>
+            <h1 className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+              This page doesn&apos;t exist
+            </h1>
+          </div>
+          <p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
+            The site or page you are looking for could not be found or is no longer available.
+            Check that you entered the correct web address and try again.
+          </p>
+          <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs font-mono-tabular text-zinc-400 dark:text-zinc-500">
+            <span>404: NOT_FOUND</span>
+            <span>ERR_RESOURCE_UNAVAILABLE</span>
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 

@@ -73,15 +73,18 @@ import {
   createVisitorBanOrKick,
   getCommentModerationMap,
   getPostModerationMap,
+  getPostViewCountsMap,
   getSiteControls,
   getSupabaseStorageUsage,
   isAnnouncementCurrentlyActive,
+  isEffectiveMaintenanceActive,
   listAdminActivityLogs,
   listModerationReports,
   listVisitorBans,
   listVisitorSessions,
   logAdminAction,
   probeAdminSupabaseSchema,
+  recordUniquePostView,
   recordVisitorHeartbeat,
   sanitizeControlsPatch,
   saveSiteControls,
@@ -89,8 +92,10 @@ import {
   updateOrRevokeVisitorBan,
   upsertCommentModeration,
   upsertPostModeration,
+  type PostModerationAction,
   checkVisitorRestriction,
 } from './supabaseAdmin.ts';
+import { resolveTotalPostViews } from '../src/lib/viewsAndSchedule.ts';
 
 export type ApiIncomingMessage = IncomingMessage & {
   query?: Record<string, string | string[] | undefined>;
@@ -244,11 +249,18 @@ function getSessionIssuedAtMs(req: ApiIncomingMessage): number | undefined {
 }
 
 function mapControlsForPublic(controls: Awaited<ReturnType<typeof getSiteControls>>['controls']) {
-  const announcementActive = isAnnouncementCurrentlyActive(controls);
+  const effective = isEffectiveMaintenanceActive(controls);
+  const announcementActive = !effective.active && isAnnouncementCurrentlyActive(controls);
   return {
-    maintenanceMode: controls.maintenanceMode,
-    maintenanceMessage: controls.maintenanceMessage,
-    maintenanceEta: controls.maintenanceEta,
+    maintenanceMode: effective.active,
+    maintenanceSource: effective.source,
+    maintenanceMessage: effective.active ? '' : controls.maintenanceMessage,
+    maintenanceEta: effective.active ? null : controls.maintenanceEta,
+    maintenanceScheduleEnabled: controls.maintenanceScheduleEnabled,
+    maintenanceScheduleDays: controls.maintenanceScheduleDays,
+    maintenanceScheduleStartTime: controls.maintenanceScheduleStartTime,
+    maintenanceScheduleEndTime: controls.maintenanceScheduleEndTime,
+    maintenanceScheduleTimezone: controls.maintenanceScheduleTimezone,
     siteName: controls.siteName,
     siteSubtitle: controls.siteSubtitle,
     logoUrl: controls.logoUrl,
@@ -263,6 +275,7 @@ function mapControlsForPublic(controls: Awaited<ReturnType<typeof getSiteControl
     enableReplies: controls.enableReplies,
     enableLikes: controls.enableLikes,
     enableDislikes: controls.enableDislikes,
+    enableViews: controls.enableViews,
     enableNotifications: controls.enableNotifications,
     enablePublicFeed: controls.enablePublicFeed,
     enableReporting: controls.enableReporting,
@@ -323,6 +336,10 @@ export async function handleApiRequest(
       const pinnedPostIds: string[] = [];
       const featuredPostIds: string[] = [];
       const editedPosts: Record<string, { content: string; editedAt: string | null }> = {};
+      const postBoosts: Record<
+        string,
+        { likes: number; dislikes: number; views: number; viewsHidden: boolean }
+      > = {};
 
       for (const row of postModMap.values()) {
         if (row.is_deleted) deletedPostIds.push(row.post_id);
@@ -331,6 +348,18 @@ export async function handleApiRequest(
         if (row.is_featured && !row.is_deleted && !row.is_hidden) featuredPostIds.push(row.post_id);
         if (row.edited_content !== null) {
           editedPosts[row.post_id] = { content: row.edited_content, editedAt: row.edited_at };
+        }
+        const fakeLikes = Math.max(0, Number(row.fake_likes_offset || 0));
+        const fakeDislikes = Math.max(0, Number(row.fake_dislikes_offset || 0));
+        const fakeViews = Math.max(0, Number(row.fake_views_offset || 0));
+        const viewsHidden = Boolean(row.views_hidden);
+        if (fakeLikes > 0 || fakeDislikes > 0 || fakeViews > 0 || viewsHidden) {
+          postBoosts[row.post_id] = {
+            likes: fakeLikes,
+            dislikes: fakeDislikes,
+            views: fakeViews,
+            viewsHidden,
+          };
         }
       }
 
@@ -350,6 +379,7 @@ export async function handleApiRequest(
           pinnedPostIds,
           featuredPostIds,
           editedPosts,
+          postBoosts,
           hiddenCommentIds,
           deletedCommentIds,
         },
@@ -431,8 +461,8 @@ export async function handleApiRequest(
         checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs }),
       ]);
 
-      if (controls.maintenanceMode) {
-        sendJson(res, 503, { code: 'MAINTENANCE', error: controls.maintenanceMessage });
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
 
@@ -601,8 +631,8 @@ export async function handleApiRequest(
         checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs }),
       ]);
 
-      if (controls.maintenanceMode) {
-        sendJson(res, 503, { error: controls.maintenanceMessage });
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
       if (restriction.restricted) {
@@ -679,8 +709,8 @@ export async function handleApiRequest(
         checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
       ]);
 
-      if (controls.maintenanceMode) {
-        sendJson(res, 503, { error: controls.maintenanceMessage });
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
       if (restriction.restricted) {
@@ -751,8 +781,8 @@ export async function handleApiRequest(
         checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
       ]);
 
-      if (controls.maintenanceMode) {
-        sendJson(res, 503, { error: controls.maintenanceMessage });
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
       if (restriction.restricted) {
@@ -849,8 +879,8 @@ export async function handleApiRequest(
         checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
       ]);
 
-      if (controls.maintenanceMode) {
-        sendJson(res, 503, { error: controls.maintenanceMessage });
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
       if (!controls.enableReporting) {
@@ -912,6 +942,79 @@ export async function handleApiRequest(
     }
 
     // -------------------------------------------------------------------------
+    // Public Unique Post Views (1 Person = 1 View Only)
+    // -------------------------------------------------------------------------
+    if (route === '/api/posts/view' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+        sendJson(res, 400, { error: 'Invalid post ID.' });
+        return;
+      }
+
+      const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active || !controls.enablePublicFeed) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+
+      const rawIp = getTrustedClientIp(req);
+      const ipHash = hashClientIp(rawIp);
+      const limitCheck = checkRateLimit('post-view', ipHash !== 'unknown' ? ipHash : hashIp(rawIp), 150, 60 * 1000);
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, { error: 'Too many view requests.' });
+        return;
+      }
+
+      const visitorId = getVisitorIdFromReq(req, body);
+      const rawVoter = parseNamedCookie(req, VOTER_COOKIE_NAME);
+      const voterId = verifySignedVoterToken(rawVoter);
+      const viewerKey = visitorId
+        ? visitorId
+        : voterId
+          ? `voter_${voterId}`
+          : `ip_${hashClientIp(`${rawIp}|${String(req.headers['user-agent'] || '').slice(0, 80)}`)}`;
+
+      const viewRes = await recordUniquePostView(postId, viewerKey);
+      sendJson(res, 200, {
+        ok: viewRes.ok,
+        postId,
+        recorded: viewRes.recorded,
+        trackedViews: viewRes.trackedViews,
+      });
+      return;
+    }
+
+    if (route === '/api/posts/views' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const rawIds = Array.isArray(body.postIds) ? body.postIds : [];
+      const postIds = Array.from(
+        new Set(
+          rawIds.filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+        )
+      ).slice(0, 100);
+
+      if (postIds.length === 0) {
+        sendJson(res, 200, { ok: true, trackedCounts: {} });
+        return;
+      }
+
+      const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+
+      const countsRes = await getPostViewCountsMap(postIds);
+      const trackedCounts: Record<string, number> = {};
+      for (const id of postIds) {
+        trackedCounts[id] = countsRes.counts.get(id) || 0;
+      }
+      sendJson(res, 200, { ok: true, trackedCounts });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
     // Public Web Push Endpoints
     // -------------------------------------------------------------------------
     if (route === '/api/push/public-key' && method === 'GET') {
@@ -939,6 +1042,10 @@ export async function handleApiRequest(
       }
 
       const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
       if (!controls.enableNotifications) {
         sendJson(res, 403, { error: 'Notifications are disabled by site controls.' });
         return;
@@ -1007,6 +1114,12 @@ export async function handleApiRequest(
         return;
       }
 
+      const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+
       const body = await readJsonBody(req);
       const postId = typeof body.postId === 'string' ? body.postId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
@@ -1027,6 +1140,12 @@ export async function handleApiRequest(
         sendJson(res, 429, {
           error: `Push rate limit reached. Try again in ${limitCheck.retryAfterSec}s.`,
         });
+        return;
+      }
+
+      const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
         return;
       }
 
@@ -1228,6 +1347,7 @@ export async function handleApiRequest(
           visitorSessionsRes,
           firestoreVisitors,
           schemaProbe,
+          viewCountsRes,
         ] = await Promise.all([
           listFirestorePostsRest(),
           getPostModerationMap(),
@@ -1240,14 +1360,33 @@ export async function handleApiRequest(
           listVisitorSessions(250),
           listFirestoreVisitorsRest(),
           probeAdminSupabaseSchema(),
+          getPostViewCountsMap(),
         ]);
 
         const nowMs = Date.now();
         const mergedPosts = postsRaw.map((p) => {
           const mod = postModMap.get(p.id);
           const isExpired = Boolean(p.hasExpiry && p.expiresAt && new Date(p.expiresAt).getTime() <= nowMs);
+          const fakeLikesOffset = Math.max(0, Number(mod?.fake_likes_offset || 0));
+          const fakeDislikesOffset = Math.max(0, Number(mod?.fake_dislikes_offset || 0));
+          const fakeViewsOffset = Math.max(0, Number(mod?.fake_views_offset || 0));
+          const realViewsCount = resolveTotalPostViews(p, viewCountsRes.counts.get(p.id) || 0);
+          const viewsCount = realViewsCount + fakeViewsOffset;
+          const likesCount = p.likesCount + fakeLikesOffset;
+          const dislikesCount = p.dislikesCount + fakeDislikesOffset;
           return {
             ...p,
+            realLikesCount: p.likesCount,
+            realDislikesCount: p.dislikesCount,
+            realViewsCount,
+            fakeLikesOffset,
+            fakeDislikesOffset,
+            fakeViewsOffset,
+            viewsHidden: Boolean(mod?.views_hidden),
+            likesCount,
+            dislikesCount,
+            viewsCount,
+            engagementScore: likesCount * 2 + dislikesCount + p.commentsCount * 3,
             content: mod?.edited_content ?? p.content,
             isEdited: p.isEdited || mod?.edited_content !== null,
             isHidden: Boolean(mod?.is_hidden),
@@ -1261,8 +1400,11 @@ export async function handleApiRequest(
         const activePosts = mergedPosts.filter((p) => !p.isDeleted && !p.isHidden && !p.isExpired);
         const totalTextPosts = activePosts.filter((p) => p.postType === 'text').length;
         const totalImagePosts = activePosts.filter((p) => p.postType !== 'text').length;
-        const totalLikes = mergedPosts.reduce((s, p) => s + p.likesCount, 0);
-        const totalDislikes = mergedPosts.reduce((s, p) => s + p.dislikesCount, 0);
+        const totalLikes = mergedPosts.filter((p) => !p.isDeleted).reduce((s, p) => s + p.likesCount, 0);
+        const totalDislikes = mergedPosts.filter((p) => !p.isDeleted).reduce((s, p) => s + p.dislikesCount, 0);
+        const totalViews = mergedPosts
+          .filter((p) => !p.isDeleted)
+          .reduce((s, p) => s + p.viewsCount, 0);
 
         const recentComments = await listAllRecentCommentsRest(postsRaw, 60);
         const visibleComments = recentComments.filter((c) => {
@@ -1286,7 +1428,13 @@ export async function handleApiRequest(
           .slice(0, 5);
 
         const popularPosts = [...activePosts]
-          .sort((a, b) => b.likesCount * 2 + b.commentsCount * 3 - (a.likesCount * 2 + a.commentsCount * 3))
+          .sort(
+            (a, b) =>
+              b.likesCount * 2 +
+              b.commentsCount * 3 +
+              Math.round(b.viewsCount * 0.15) -
+              (a.likesCount * 2 + a.commentsCount * 3 + Math.round(a.viewsCount * 0.15))
+          )
           .slice(0, 5);
 
         const visitorLastSeenById = new Map<string, number>();
@@ -1309,6 +1457,8 @@ export async function handleApiRequest(
           }
         }
 
+        const effectiveMaint = isEffectiveMaintenanceActive(controlsRes.controls, nowMs);
+
         sendJson(res, 200, {
           ok: true,
           schemaReady: schemaProbe.schemaReady,
@@ -1322,6 +1472,7 @@ export async function handleApiRequest(
             totalCommentsAndReplies: totalCommentsSum,
             totalLikes,
             totalDislikes,
+            totalViews,
             totalReports: reports.length,
             pendingReports,
             totalSubscribers: pushDiag.totalSubscribers,
@@ -1332,8 +1483,12 @@ export async function handleApiRequest(
           },
           siteStatus: {
             maintenanceMode: controlsRes.controls.maintenanceMode,
+            effectiveMaintenanceMode: effectiveMaint.active,
+            maintenanceSource: effectiveMaint.source,
+            maintenanceScheduleEnabled: controlsRes.controls.maintenanceScheduleEnabled,
             enablePublicFeed: controlsRes.controls.enablePublicFeed,
             postingEnabled: controlsRes.controls.postingEnabled,
+            enableViews: controlsRes.controls.enableViews,
             enableNotifications: controlsRes.controls.enableNotifications,
             announcementActive: isAnnouncementCurrentlyActive(controlsRes.controls),
           },
@@ -1361,13 +1516,15 @@ export async function handleApiRequest(
       // 2. Posts Management
       // -----------------------------------------------------------------------
       if (route === '/api/admin/posts' && method === 'GET') {
-        const [postsRaw, postModMap, reportsRes, visitorSessionsRes, bansRes] = await Promise.all([
-          listFirestorePostsRest(),
-          getPostModerationMap(),
-          listModerationReports(400),
-          listVisitorSessions(500),
-          listVisitorBans(300),
-        ]);
+        const [postsRaw, postModMap, reportsRes, visitorSessionsRes, bansRes, viewCountsRes] =
+          await Promise.all([
+            listFirestorePostsRest(),
+            getPostModerationMap(),
+            listModerationReports(400),
+            listVisitorSessions(500),
+            listVisitorBans(300),
+            getPostViewCountsMap(),
+          ]);
 
         const reportCountsByPost = new Map<string, number>();
         for (const r of reportsRes.reports) {
@@ -1419,8 +1576,26 @@ export async function handleApiRequest(
               (vis.ipHash ? activeBanByIp.get(vis.ipHash) : undefined) ||
               null
             : null;
+          const realViewsCount = resolveTotalPostViews(p, viewCountsRes.counts.get(p.id) || 0);
+          const fakeLikesOffset = Math.max(0, Number(mod?.fake_likes_offset || 0));
+          const fakeDislikesOffset = Math.max(0, Number(mod?.fake_dislikes_offset || 0));
+          const fakeViewsOffset = Math.max(0, Number(mod?.fake_views_offset || 0));
+          const likesCount = p.likesCount + fakeLikesOffset;
+          const dislikesCount = p.dislikesCount + fakeDislikesOffset;
+          const viewsCount = realViewsCount + fakeViewsOffset;
           return {
             ...p,
+            realLikesCount: p.likesCount,
+            realDislikesCount: p.dislikesCount,
+            realViewsCount,
+            fakeLikesOffset,
+            fakeDislikesOffset,
+            fakeViewsOffset,
+            viewsHidden: Boolean(mod?.views_hidden),
+            likesCount,
+            dislikesCount,
+            viewsCount,
+            engagementScore: likesCount * 2 + dislikesCount + p.commentsCount * 3,
             authorVisitorId: vis?.visitorId || null,
             authorIpHash: vis?.ipHash || null,
             authorIpHint: vis?.ipHint || null,
@@ -1480,8 +1655,20 @@ export async function handleApiRequest(
       if (route === '/api/admin/posts/moderate' && method === 'POST') {
         const body = await readJsonBody(req);
         const action = body.action;
-        const allowedActions = ['hide', 'restore', 'pin', 'unpin', 'feature', 'unfeature', 'edit', 'delete'];
-        if (typeof action !== 'string' || !allowedActions.includes(action)) {
+        const allowedActions: PostModerationAction[] = [
+          'hide',
+          'restore',
+          'pin',
+          'unpin',
+          'feature',
+          'unfeature',
+          'edit',
+          'delete',
+          'hide_views',
+          'reveal_views',
+          'set_engagement',
+        ];
+        if (typeof action !== 'string' || !allowedActions.includes(action as PostModerationAction)) {
           sendJson(res, 400, { error: 'Invalid moderation action.' });
           return;
         }
@@ -1499,6 +1686,14 @@ export async function handleApiRequest(
 
         const editedContent = typeof body.editedContent === 'string' ? body.editedContent : undefined;
         const moderationNote = typeof body.moderationNote === 'string' ? body.moderationNote : undefined;
+        const fakeLikesOffset =
+          body.fakeLikesOffset !== undefined ? Number(body.fakeLikesOffset) : undefined;
+        const fakeDislikesOffset =
+          body.fakeDislikesOffset !== undefined ? Number(body.fakeDislikesOffset) : undefined;
+        const fakeViewsOffset =
+          body.fakeViewsOffset !== undefined ? Number(body.fakeViewsOffset) : undefined;
+        const viewsHidden =
+          typeof body.viewsHidden === 'boolean' ? body.viewsHidden : undefined;
 
         const postsMap = new Map((await listFirestorePostsRest()).map((p) => [p.id, p]));
         let imagesDeleted = 0;
@@ -1507,10 +1702,14 @@ export async function handleApiRequest(
           const post = postsMap.get(id);
           const resMod = await upsertPostModeration({
             postId: id,
-            action: action as 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'edit' | 'delete',
+            action: action as PostModerationAction,
             editedContent,
             imageKeys: action === 'delete' && post ? post.imageKeys : undefined,
             moderationNote,
+            fakeLikesOffset,
+            fakeDislikesOffset,
+            fakeViewsOffset,
+            viewsHidden,
           });
           if (!resMod.ok) {
             sendJson(res, 500, { error: resMod.error || 'Failed to update moderation record.' });
@@ -1550,7 +1749,13 @@ export async function handleApiRequest(
           targetType: 'post',
           targetId: postIds.length === 1 ? postIds[0] : `${postIds.length}_posts`,
           summary: `${action.toUpperCase()} applied to ${postIds.length} post(s)`,
-          details: { count: postIds.length, imagesDeleted },
+          details: {
+            count: postIds.length,
+            imagesDeleted,
+            ...(action === 'set_engagement'
+              ? { fakeLikesOffset, fakeDislikesOffset, fakeViewsOffset, viewsHidden }
+              : {}),
+          },
           ipHash: adminIpHash,
         });
 
@@ -2006,16 +2211,20 @@ export async function handleApiRequest(
       // -----------------------------------------------------------------------
       if (route === '/api/admin/analytics' && method === 'GET') {
         const periodDays = Math.min(365, Math.max(1, Number(searchParams.get('days')) || 30));
-        const [posts, firestoreVisitors, supabaseVisRes] = await Promise.all([
+        const [posts, firestoreVisitors, supabaseVisRes, viewCountsRes, postModMap] = await Promise.all([
           listFirestorePostsRest(),
           listFirestoreVisitorsRest(),
           listVisitorSessions(500),
+          getPostViewCountsMap(),
+          getPostModerationMap(),
         ]);
 
         const analytics = computeAnalyticsFromCollections({
           posts,
           firestoreVisitors,
           supabaseVisitors: supabaseVisRes.visitors,
+          viewCountsMap: viewCountsRes.counts,
+          postModMap,
           periodDays,
         });
 
@@ -2110,7 +2319,15 @@ export async function handleApiRequest(
           return;
         }
 
-        const saved = await saveSiteControls(patched.controls);
+        const updatingSchedule =
+          body.maintenanceScheduleEnabled !== undefined ||
+          body.maintenanceScheduleDays !== undefined ||
+          body.maintenanceScheduleStartTime !== undefined ||
+          body.maintenanceScheduleEndTime !== undefined ||
+          body.maintenanceScheduleTimezone !== undefined;
+        const updatingViews = body.enableViews !== undefined;
+
+        const saved = await saveSiteControls(patched.controls, { updatingSchedule, updatingViews });
         if (!saved.ok) {
           sendJson(res, 500, { error: saved.error || 'Unable to save controls.' });
           return;
@@ -2122,7 +2339,7 @@ export async function handleApiRequest(
           if (db) {
             const { FieldValue } = await import('firebase-admin/firestore');
             await db.doc('siteConfig/public').set({
-              maintenanceMode: patched.controls.maintenanceMode,
+              maintenanceMode: isEffectiveMaintenanceActive(patched.controls).active,
               maintenanceMessage: patched.controls.maintenanceMessage,
               siteName: patched.controls.siteName,
               siteSubtitle: patched.controls.siteSubtitle,
@@ -2151,9 +2368,13 @@ export async function handleApiRequest(
               ? patched.controls.maintenanceMode
                 ? 'maintenance_enabled'
                 : 'maintenance_disabled'
-              : 'controls_updated',
+              : updatingSchedule
+                ? 'maintenance_schedule_updated'
+                : 'controls_updated',
           targetType: 'site_controls',
-          summary: `Updated centralized controls (maintenance=${patched.controls.maintenanceMode}, feed=${patched.controls.enablePublicFeed})`,
+          summary: updatingSchedule
+            ? `Updated maintenance schedule (enabled=${patched.controls.maintenanceScheduleEnabled}, ${patched.controls.maintenanceScheduleStartTime}-${patched.controls.maintenanceScheduleEndTime} ${patched.controls.maintenanceScheduleTimezone})`
+            : `Updated centralized controls (maintenance=${patched.controls.maintenanceMode}, feed=${patched.controls.enablePublicFeed})`,
           ipHash: adminIpHash,
         });
 
@@ -2221,19 +2442,28 @@ export async function handleApiRequest(
 
         let records: Array<Record<string, unknown>> = [];
         if (dataset === 'posts') {
-          const [postsRaw, postModMap] = await Promise.all([
+          const [postsRaw, postModMap, viewCountsRes] = await Promise.all([
             listFirestorePostsRest(),
             getPostModerationMap(),
+            getPostViewCountsMap(),
           ]);
           records = postsRaw.map((p) => {
             const mod = postModMap.get(p.id);
+            const fakeLikes = Math.max(0, Number(mod?.fake_likes_offset || 0));
+            const fakeDislikes = Math.max(0, Number(mod?.fake_dislikes_offset || 0));
+            const fakeViews = Math.max(0, Number(mod?.fake_views_offset || 0));
             return {
               id: p.id,
               postType: p.postType,
               authorAlias: p.authorAlias,
               content: mod?.edited_content ?? p.content,
-              likesCount: p.likesCount,
-              dislikesCount: p.dislikesCount,
+              viewsCount: resolveTotalPostViews(p, viewCountsRes.counts.get(p.id) || 0) + fakeViews,
+              likesCount: p.likesCount + fakeLikes,
+              dislikesCount: p.dislikesCount + fakeDislikes,
+              fakeLikesOffset: fakeLikes,
+              fakeDislikesOffset: fakeDislikes,
+              fakeViewsOffset: fakeViews,
+              viewsHidden: Boolean(mod?.views_hidden),
               commentsCount: p.commentsCount,
               isPinned: Boolean(mod?.is_pinned ?? p.isPinned),
               isFeatured: Boolean(mod?.is_featured),

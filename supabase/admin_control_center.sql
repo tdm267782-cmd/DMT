@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS public.site_controls (
   maintenance_mode boolean NOT NULL DEFAULT false,
   maintenance_message text NOT NULL DEFAULT 'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
   maintenance_eta timestamptz,
+  maintenance_schedule_enabled boolean NOT NULL DEFAULT false,
+  maintenance_schedule_days jsonb NOT NULL DEFAULT '[0,1,2,3,4,5,6]'::jsonb,
+  maintenance_schedule_start_time text NOT NULL DEFAULT '00:00',
+  maintenance_schedule_end_time text NOT NULL DEFAULT '06:00',
+  maintenance_schedule_timezone text NOT NULL DEFAULT 'UTC',
   site_name text NOT NULL DEFAULT 'DARK MONASTALKS',
   site_subtitle text NOT NULL DEFAULT 'SINCE 2026',
   logo_url text NOT NULL DEFAULT '/assets/aistudio/logo.webp',
@@ -22,6 +27,7 @@ CREATE TABLE IF NOT EXISTS public.site_controls (
   enable_replies boolean NOT NULL DEFAULT true,
   enable_likes boolean NOT NULL DEFAULT true,
   enable_dislikes boolean NOT NULL DEFAULT true,
+  enable_views boolean NOT NULL DEFAULT true,
   enable_notifications boolean NOT NULL DEFAULT true,
   enable_public_feed boolean NOT NULL DEFAULT true,
   enable_reporting boolean NOT NULL DEFAULT true,
@@ -33,6 +39,14 @@ CREATE TABLE IF NOT EXISTS public.site_controls (
   guidelines jsonb NOT NULL DEFAULT '["No harassment, threats, hate speech, or targeted bullying.","Never share private personal details, addresses, or phone numbers.","Text-only posts stay permanently; photo posts purge after 30 days.","Rate limits and spam filters protect against flooding and abuse."]'::jsonb,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.site_controls
+  ADD COLUMN IF NOT EXISTS maintenance_schedule_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS maintenance_schedule_days jsonb NOT NULL DEFAULT '[0,1,2,3,4,5,6]'::jsonb,
+  ADD COLUMN IF NOT EXISTS maintenance_schedule_start_time text NOT NULL DEFAULT '00:00',
+  ADD COLUMN IF NOT EXISTS maintenance_schedule_end_time text NOT NULL DEFAULT '06:00',
+  ADD COLUMN IF NOT EXISTS maintenance_schedule_timezone text NOT NULL DEFAULT 'UTC',
+  ADD COLUMN IF NOT EXISTS enable_views boolean NOT NULL DEFAULT true;
 
 INSERT INTO public.site_controls (id) VALUES ('default') ON CONFLICT (id) DO NOTHING;
 
@@ -107,9 +121,19 @@ CREATE TABLE IF NOT EXISTS public.post_moderation (
   edited_at timestamptz,
   is_deleted boolean NOT NULL DEFAULT false,
   deleted_at timestamptz,
+  fake_likes_offset integer NOT NULL DEFAULT 0,
+  fake_dislikes_offset integer NOT NULL DEFAULT 0,
+  fake_views_offset integer NOT NULL DEFAULT 0,
+  views_hidden boolean NOT NULL DEFAULT false,
   moderation_note text,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.post_moderation
+  ADD COLUMN IF NOT EXISTS fake_likes_offset integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS fake_dislikes_offset integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS fake_views_offset integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS views_hidden boolean NOT NULL DEFAULT false;
 
 CREATE INDEX IF NOT EXISTS idx_post_moderation_flags
   ON public.post_moderation (is_hidden, is_deleted, is_pinned, is_featured);
@@ -247,6 +271,23 @@ CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created
 ALTER TABLE public.admin_activity_logs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.admin_activity_logs FROM anon, authenticated;
 
+-- 10. Unique Post Views (Strictly 1 view per anonymous visitor per post)
+CREATE TABLE IF NOT EXISTS public.post_views (
+  post_id text NOT NULL,
+  visitor_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, visitor_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_views_post_id
+  ON public.post_views (post_id);
+
+CREATE INDEX IF NOT EXISTS idx_post_views_created_at
+  ON public.post_views (created_at DESC);
+
+ALTER TABLE public.post_views ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.post_views FROM anon, authenticated;
+
 -- Ensure server-side service_role can always read/write all Admin Control Center tables
 GRANT USAGE ON SCHEMA public TO service_role;
 GRANT ALL ON TABLE
@@ -259,7 +300,8 @@ GRANT ALL ON TABLE
   public.push_subscriptions,
   public.push_dispatches,
   public.push_delivery_logs,
-  public.admin_activity_logs
+  public.admin_activity_logs,
+  public.post_views
 TO service_role;
 
 -- Immediately refresh PostgREST schema cache so API endpoints see new tables & columns right away

@@ -28,6 +28,11 @@ export interface Post {
   likesCount: number;
   dislikesCount: number;
   commentsCount: number;
+  viewsCount?: number;
+  fakeLikesOffset?: number;
+  fakeDislikesOffset?: number;
+  fakeViewsOffset?: number;
+  viewsHidden?: boolean;
   engagementScore: number;
   status: 'active' | 'removed';
   createdAt: Date;
@@ -53,6 +58,7 @@ export interface ModerationSettings {
   enableReplies: boolean;
   enableLikes: boolean;
   enableDislikes: boolean;
+  enableViews: boolean;
   enableNotifications: boolean;
   enablePublicFeed: boolean;
   enableReporting: boolean;
@@ -65,8 +71,14 @@ export interface ModerationSettings {
 
 export interface SiteConfig {
   maintenanceMode: boolean;
+  maintenanceSource?: 'manual' | 'scheduled' | 'none';
   maintenanceMessage: string;
   maintenanceEta: string | null;
+  maintenanceScheduleEnabled?: boolean;
+  maintenanceScheduleDays?: number[];
+  maintenanceScheduleStartTime?: string;
+  maintenanceScheduleEndTime?: string;
+  maintenanceScheduleTimezone?: string;
   siteName: string;
   siteSubtitle: string;
   logoUrl: string;
@@ -81,6 +93,7 @@ export interface SiteConfig {
   enableReplies: boolean;
   enableLikes: boolean;
   enableDislikes: boolean;
+  enableViews: boolean;
   enableNotifications: boolean;
   enablePublicFeed: boolean;
   enableReporting: boolean;
@@ -99,6 +112,10 @@ export interface ModerationOverlays {
   pinnedPostIds: string[];
   featuredPostIds: string[];
   editedPosts: Record<string, { content: string; editedAt: string | null }>;
+  postBoosts?: Record<
+    string,
+    { likes: number; dislikes: number; views: number; viewsHidden: boolean }
+  >;
   hiddenCommentIds: string[];
   deletedCommentIds: string[];
 }

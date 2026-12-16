@@ -1,5 +1,12 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseUrl, deleteSupabaseImages, SUPABASE_BUCKET } from './supabase.ts';
+import {
+  isScheduledMaintenanceActive,
+  isValidIanaTimeZone,
+  isValidScheduleTime,
+  normalizeScheduleDays,
+  parseTimeToMinutes,
+} from '../src/lib/viewsAndSchedule.ts';
 
 function stripQuotes(val: string): string {
   return val.trim().replace(/^["']+|["']+$/g, '').trim();
@@ -120,10 +127,24 @@ export async function probeAdminSupabaseSchema(): Promise<SupabaseSchemaProbe> {
   }
 
   const checks: Array<{ name: string; run: () => Promise<{ error: { code?: string; message?: string } | null }> }> = [
-    { name: 'site_controls', run: async () => await admin.from('site_controls').select('id').limit(1) },
+    {
+      name: 'site_controls (schedule & views columns)',
+      run: async () =>
+        await admin
+          .from('site_controls')
+          .select('id, enable_views, maintenance_schedule_enabled, maintenance_schedule_days, maintenance_schedule_start_time, maintenance_schedule_end_time, maintenance_schedule_timezone')
+          .limit(1),
+    },
     { name: 'visitor_sessions', run: async () => await admin.from('visitor_sessions').select('visitor_id').limit(1) },
     { name: 'visitor_bans', run: async () => await admin.from('visitor_bans').select('id').limit(1) },
-    { name: 'post_moderation', run: async () => await admin.from('post_moderation').select('post_id').limit(1) },
+    {
+      name: 'post_moderation (boost & views columns)',
+      run: async () =>
+        await admin
+          .from('post_moderation')
+          .select('post_id, fake_likes_offset, fake_dislikes_offset, fake_views_offset, views_hidden')
+          .limit(1),
+    },
     { name: 'comment_moderation', run: async () => await admin.from('comment_moderation').select('comment_id').limit(1) },
     { name: 'moderation_reports', run: async () => await admin.from('moderation_reports').select('id').limit(1) },
     {
@@ -133,6 +154,7 @@ export async function probeAdminSupabaseSchema(): Promise<SupabaseSchemaProbe> {
     { name: 'push_dispatches', run: async () => await admin.from('push_dispatches').select('event_key').limit(1) },
     { name: 'push_delivery_logs', run: async () => await admin.from('push_delivery_logs').select('id').limit(1) },
     { name: 'admin_activity_logs', run: async () => await admin.from('admin_activity_logs').select('id').limit(1) },
+    { name: 'post_views', run: async () => await admin.from('post_views').select('post_id, visitor_id').limit(1) },
   ];
 
   const missingTables: string[] = [];
@@ -184,6 +206,11 @@ export interface SiteControlsState {
   maintenanceMode: boolean;
   maintenanceMessage: string;
   maintenanceEta: string | null;
+  maintenanceScheduleEnabled: boolean;
+  maintenanceScheduleDays: number[];
+  maintenanceScheduleStartTime: string;
+  maintenanceScheduleEndTime: string;
+  maintenanceScheduleTimezone: string;
   siteName: string;
   siteSubtitle: string;
   logoUrl: string;
@@ -198,6 +225,7 @@ export interface SiteControlsState {
   enableReplies: boolean;
   enableLikes: boolean;
   enableDislikes: boolean;
+  enableViews: boolean;
   enableNotifications: boolean;
   enablePublicFeed: boolean;
   enableReporting: boolean;
@@ -215,6 +243,11 @@ export const DEFAULT_SITE_CONTROLS: SiteControlsState = {
   maintenanceMessage:
     'Dark Monastalks is temporarily down for scheduled maintenance. Check back shortly.',
   maintenanceEta: null,
+  maintenanceScheduleEnabled: false,
+  maintenanceScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+  maintenanceScheduleStartTime: '00:00',
+  maintenanceScheduleEndTime: '06:00',
+  maintenanceScheduleTimezone: 'UTC',
   siteName: 'DARK MONASTALKS',
   siteSubtitle: 'SINCE 2026',
   logoUrl: '/assets/aistudio/logo.webp',
@@ -230,6 +263,7 @@ export const DEFAULT_SITE_CONTROLS: SiteControlsState = {
   enableReplies: true,
   enableLikes: true,
   enableDislikes: true,
+  enableViews: true,
   enableNotifications: true,
   enablePublicFeed: true,
   enableReporting: true,
@@ -259,6 +293,11 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
       ? announcementMsg.trim().length > 0
       : Boolean(row.announcement_enabled);
 
+  const scheduleDays =
+    row.maintenance_schedule_days !== undefined
+      ? normalizeScheduleDays(row.maintenance_schedule_days)
+      : DEFAULT_SITE_CONTROLS.maintenanceScheduleDays;
+
   return {
     maintenanceMode: Boolean(row.maintenance_mode),
     maintenanceMessage:
@@ -266,6 +305,17 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
         ? row.maintenance_message.trim()
         : DEFAULT_SITE_CONTROLS.maintenanceMessage,
     maintenanceEta: typeof row.maintenance_eta === 'string' ? row.maintenance_eta : null,
+    maintenanceScheduleEnabled: Boolean(row.maintenance_schedule_enabled),
+    maintenanceScheduleDays: scheduleDays,
+    maintenanceScheduleStartTime: isValidScheduleTime(row.maintenance_schedule_start_time)
+      ? row.maintenance_schedule_start_time.trim()
+      : DEFAULT_SITE_CONTROLS.maintenanceScheduleStartTime,
+    maintenanceScheduleEndTime: isValidScheduleTime(row.maintenance_schedule_end_time)
+      ? row.maintenance_schedule_end_time.trim()
+      : DEFAULT_SITE_CONTROLS.maintenanceScheduleEndTime,
+    maintenanceScheduleTimezone: isValidIanaTimeZone(row.maintenance_schedule_timezone)
+      ? row.maintenance_schedule_timezone.trim()
+      : DEFAULT_SITE_CONTROLS.maintenanceScheduleTimezone,
     siteName:
       typeof row.site_name === 'string' && row.site_name.trim()
         ? row.site_name.trim()
@@ -295,6 +345,7 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
     enableReplies: row.enable_replies === undefined ? true : Boolean(row.enable_replies),
     enableLikes: row.enable_likes === undefined ? true : Boolean(row.enable_likes),
     enableDislikes: row.enable_dislikes === undefined ? true : Boolean(row.enable_dislikes),
+    enableViews: row.enable_views === undefined ? true : Boolean(row.enable_views),
     enableNotifications:
       row.enable_notifications === undefined ? true : Boolean(row.enable_notifications),
     enablePublicFeed: row.enable_public_feed === undefined ? true : Boolean(row.enable_public_feed),
@@ -403,6 +454,15 @@ export async function getSiteControls(): Promise<{
   }
 }
 
+export function isEffectiveMaintenanceActive(
+  controls: SiteControlsState,
+  nowMs = Date.now()
+): { active: boolean; source: 'manual' | 'scheduled' | 'none' } {
+  if (controls.maintenanceMode) return { active: true, source: 'manual' };
+  if (isScheduledMaintenanceActive(controls, nowMs)) return { active: true, source: 'scheduled' };
+  return { active: false, source: 'none' };
+}
+
 export function isAnnouncementCurrentlyActive(controls: SiteControlsState): boolean {
   if (!controls.announcementEnabled || !controls.announcementBanner.trim()) return false;
   const now = Date.now();
@@ -474,6 +534,60 @@ export function sanitizeControlsPatch(
         ? announcementBanner.length > 0
         : current.announcementEnabled;
 
+  const maintenanceScheduleEnabled =
+    raw.maintenanceScheduleEnabled !== undefined
+      ? Boolean(raw.maintenanceScheduleEnabled)
+      : current.maintenanceScheduleEnabled;
+
+  const maintenanceScheduleDays =
+    raw.maintenanceScheduleDays !== undefined
+      ? normalizeScheduleDays(raw.maintenanceScheduleDays)
+      : current.maintenanceScheduleDays;
+
+  const maintenanceScheduleStartTime =
+    raw.maintenanceScheduleStartTime !== undefined
+      ? isValidScheduleTime(raw.maintenanceScheduleStartTime)
+        ? raw.maintenanceScheduleStartTime.trim()
+        : ''
+      : current.maintenanceScheduleStartTime;
+
+  const maintenanceScheduleEndTime =
+    raw.maintenanceScheduleEndTime !== undefined
+      ? isValidScheduleTime(raw.maintenanceScheduleEndTime)
+        ? raw.maintenanceScheduleEndTime.trim()
+        : ''
+      : current.maintenanceScheduleEndTime;
+
+  const maintenanceScheduleTimezone =
+    raw.maintenanceScheduleTimezone !== undefined
+      ? isValidIanaTimeZone(raw.maintenanceScheduleTimezone)
+        ? raw.maintenanceScheduleTimezone.trim()
+        : 'UTC'
+      : current.maintenanceScheduleTimezone;
+
+  if (
+    raw.maintenanceScheduleStartTime !== undefined &&
+    !isValidScheduleTime(maintenanceScheduleStartTime)
+  ) {
+    return { ok: false, error: 'Schedule start time must use HH:MM (24-hour) format.' };
+  }
+  if (
+    raw.maintenanceScheduleEndTime !== undefined &&
+    !isValidScheduleTime(maintenanceScheduleEndTime)
+  ) {
+    return { ok: false, error: 'Schedule stop time must use HH:MM (24-hour) format.' };
+  }
+  if (maintenanceScheduleEnabled) {
+    if (maintenanceScheduleDays.length === 0) {
+      return { ok: false, error: 'Select at least one day of the week for the maintenance schedule.' };
+    }
+    const sMin = parseTimeToMinutes(maintenanceScheduleStartTime);
+    const eMin = parseTimeToMinutes(maintenanceScheduleEndTime);
+    if (sMin === null || eMin === null || sMin === eMin) {
+      return { ok: false, error: 'Schedule start time and stop time cannot be identical.' };
+    }
+  }
+
   const next: SiteControlsState = {
     maintenanceMode:
       raw.maintenanceMode !== undefined ? Boolean(raw.maintenanceMode) : current.maintenanceMode,
@@ -485,6 +599,13 @@ export function sanitizeControlsPatch(
       raw.maintenanceEta !== undefined
         ? normalizeOptionalIso(raw.maintenanceEta)
         : current.maintenanceEta,
+    maintenanceScheduleEnabled,
+    maintenanceScheduleDays,
+    maintenanceScheduleStartTime:
+      maintenanceScheduleStartTime || DEFAULT_SITE_CONTROLS.maintenanceScheduleStartTime,
+    maintenanceScheduleEndTime:
+      maintenanceScheduleEndTime || DEFAULT_SITE_CONTROLS.maintenanceScheduleEndTime,
+    maintenanceScheduleTimezone,
     siteName,
     siteSubtitle,
     logoUrl,
@@ -513,6 +634,8 @@ export function sanitizeControlsPatch(
     enableLikes: raw.enableLikes !== undefined ? Boolean(raw.enableLikes) : current.enableLikes,
     enableDislikes:
       raw.enableDislikes !== undefined ? Boolean(raw.enableDislikes) : current.enableDislikes,
+    enableViews:
+      raw.enableViews !== undefined ? Boolean(raw.enableViews) : current.enableViews,
     enableNotifications:
       raw.enableNotifications !== undefined
         ? Boolean(raw.enableNotifications)
@@ -547,7 +670,8 @@ export function sanitizeControlsPatch(
 }
 
 export async function saveSiteControls(
-  controls: SiteControlsState
+  controls: SiteControlsState,
+  options?: { updatingSchedule?: boolean; updatingViews?: boolean }
 ): Promise<{ ok: boolean; error?: string }> {
   const admin = getSupabaseServiceClient();
   if (!admin) {
@@ -557,45 +681,67 @@ export async function saveSiteControls(
     };
   }
 
-  const { error } = await admin.from('site_controls').upsert(
-    {
-      id: 'default',
-      maintenance_mode: controls.maintenanceMode,
-      maintenance_message: controls.maintenanceMessage,
-      maintenance_eta: controls.maintenanceEta,
-      site_name: controls.siteName,
-      site_subtitle: controls.siteSubtitle,
-      logo_url: controls.logoUrl,
-      community_description: controls.communityDescription,
-      announcement_enabled: controls.announcementEnabled,
-      announcement_message: controls.announcementBanner,
-      announcement_start_at: controls.announcementStartAt,
-      announcement_end_at: controls.announcementEndAt,
-      enable_text_posts: controls.enableTextPosts,
-      enable_image_posts: controls.enableImagePosts,
-      enable_comments: controls.enableComments,
-      enable_replies: controls.enableReplies,
-      enable_likes: controls.enableLikes,
-      enable_dislikes: controls.enableDislikes,
-      enable_notifications: controls.enableNotifications,
-      enable_public_feed: controls.enablePublicFeed,
-      enable_reporting: controls.enableReporting,
-      enable_new_visitor_interactions: controls.enableNewVisitorInteractions,
-      posting_enabled: controls.postingEnabled,
-      max_post_length: controls.maxPostLength,
-      max_images_per_post: controls.maxImagesPerPost,
-      post_retention_days: controls.postRetentionDays,
-      guidelines: controls.guidelines,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  const basePayload = {
+    id: 'default',
+    maintenance_mode: controls.maintenanceMode,
+    maintenance_message: controls.maintenanceMessage,
+    maintenance_eta: controls.maintenanceEta,
+    site_name: controls.siteName,
+    site_subtitle: controls.siteSubtitle,
+    logo_url: controls.logoUrl,
+    community_description: controls.communityDescription,
+    announcement_enabled: controls.announcementEnabled,
+    announcement_message: controls.announcementBanner,
+    announcement_start_at: controls.announcementStartAt,
+    announcement_end_at: controls.announcementEndAt,
+    enable_text_posts: controls.enableTextPosts,
+    enable_image_posts: controls.enableImagePosts,
+    enable_comments: controls.enableComments,
+    enable_replies: controls.enableReplies,
+    enable_likes: controls.enableLikes,
+    enable_dislikes: controls.enableDislikes,
+    enable_notifications: controls.enableNotifications,
+    enable_public_feed: controls.enablePublicFeed,
+    enable_reporting: controls.enableReporting,
+    enable_new_visitor_interactions: controls.enableNewVisitorInteractions,
+    posting_enabled: controls.postingEnabled,
+    max_post_length: controls.maxPostLength,
+    max_images_per_post: controls.maxImagesPerPost,
+    post_retention_days: controls.postRetentionDays,
+    guidelines: controls.guidelines,
+    updated_at: new Date().toISOString(),
+  };
+
+  const fullPayload = {
+    ...basePayload,
+    enable_views: controls.enableViews,
+    maintenance_schedule_enabled: controls.maintenanceScheduleEnabled,
+    maintenance_schedule_days: controls.maintenanceScheduleDays,
+    maintenance_schedule_start_time: controls.maintenanceScheduleStartTime,
+    maintenance_schedule_end_time: controls.maintenanceScheduleEndTime,
+    maintenance_schedule_timezone: controls.maintenanceScheduleTimezone,
+  };
+
+  const { error } = await admin.from('site_controls').upsert(fullPayload, { onConflict: 'id' });
 
   if (error) {
+    // Graceful backward compatibility if new schedule/views columns aren't migrated yet
+    if (
+      isMissingRelationError(error) &&
+      !options?.updatingSchedule &&
+      !options?.updatingViews &&
+      !controls.maintenanceScheduleEnabled &&
+      controls.enableViews
+    ) {
+      const { error: fallbackErr } = await admin
+        .from('site_controls')
+        .upsert(basePayload, { onConflict: 'id' });
+      if (!fallbackErr) return { ok: true };
+    }
     if (isMissingRelationError(error)) {
       return {
         ok: false,
-        error: 'Run supabase/admin_control_center.sql in Supabase SQL Editor to persist website controls.',
+        error: 'Run the updated supabase/admin_control_center.sql in Supabase SQL Editor to persist website controls, views visibility & maintenance schedule.',
       };
     }
     return { ok: false, error: error.message || 'Unable to save website controls.' };
@@ -1063,6 +1209,10 @@ export interface PostModerationRow {
   edited_at: string | null;
   is_deleted: boolean;
   deleted_at: string | null;
+  fake_likes_offset?: number;
+  fake_dislikes_offset?: number;
+  fake_views_offset?: number;
+  views_hidden?: boolean;
   moderation_note: string | null;
   updated_at: string;
 }
@@ -1109,12 +1259,35 @@ export async function getCommentModerationMap(): Promise<Map<string, CommentMode
   return map;
 }
 
+function clampFakeOffset(val: unknown): number {
+  const n = Math.floor(Number(val));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(1_000_000_000, n);
+}
+
+export type PostModerationAction =
+  | 'hide'
+  | 'restore'
+  | 'pin'
+  | 'unpin'
+  | 'feature'
+  | 'unfeature'
+  | 'edit'
+  | 'delete'
+  | 'hide_views'
+  | 'reveal_views'
+  | 'set_engagement';
+
 export async function upsertPostModeration(params: {
   postId: string;
-  action: 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'edit' | 'delete';
+  action: PostModerationAction;
   editedContent?: string;
   imageKeys?: string[];
   moderationNote?: string;
+  fakeLikesOffset?: number;
+  fakeDislikesOffset?: number;
+  fakeViewsOffset?: number;
+  viewsHidden?: boolean;
 }): Promise<{ ok: boolean; row?: PostModerationRow; imagesDeleted?: number; error?: string }> {
   const admin = getSupabaseServiceClient();
   if (!admin) return { ok: false, error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server.' };
@@ -1126,7 +1299,7 @@ export async function upsertPostModeration(params: {
     .maybeSingle();
 
   const nowIso = new Date().toISOString();
-  const base: Record<string, unknown> = {
+  const legacyPayload: Record<string, unknown> = {
     post_id: params.postId,
     is_hidden: Boolean(existing?.is_hidden),
     is_pinned: Boolean(existing?.is_pinned),
@@ -1141,58 +1314,108 @@ export async function upsertPostModeration(params: {
     updated_at: nowIso,
   };
 
+  let fakeLikesOffset = clampFakeOffset(existing?.fake_likes_offset);
+  let fakeDislikesOffset = clampFakeOffset(existing?.fake_dislikes_offset);
+  let fakeViewsOffset = clampFakeOffset(existing?.fake_views_offset);
+  let viewsHidden = Boolean(existing?.views_hidden);
+
   let imagesDeleted = 0;
   switch (params.action) {
     case 'hide':
-      base.is_hidden = true;
+      legacyPayload.is_hidden = true;
       break;
     case 'restore':
-      base.is_hidden = false;
-      base.is_deleted = false;
-      base.deleted_at = null;
+      legacyPayload.is_hidden = false;
+      legacyPayload.is_deleted = false;
+      legacyPayload.deleted_at = null;
       break;
     case 'pin':
-      base.is_pinned = true;
-      base.pinned_at = nowIso;
+      legacyPayload.is_pinned = true;
+      legacyPayload.pinned_at = nowIso;
       break;
     case 'unpin':
-      base.is_pinned = false;
-      base.pinned_at = null;
+      legacyPayload.is_pinned = false;
+      legacyPayload.pinned_at = null;
       break;
     case 'feature':
-      base.is_featured = true;
-      base.featured_at = nowIso;
+      legacyPayload.is_featured = true;
+      legacyPayload.featured_at = nowIso;
       break;
     case 'unfeature':
-      base.is_featured = false;
-      base.featured_at = null;
+      legacyPayload.is_featured = false;
+      legacyPayload.featured_at = null;
       break;
     case 'edit':
-      base.edited_content = (params.editedContent || '').trim().slice(0, 2000);
-      base.edited_at = nowIso;
+      legacyPayload.edited_content = (params.editedContent || '').trim().slice(0, 2000);
+      legacyPayload.edited_at = nowIso;
       break;
     case 'delete':
-      base.is_deleted = true;
-      base.is_hidden = true;
-      base.deleted_at = nowIso;
+      legacyPayload.is_deleted = true;
+      legacyPayload.is_hidden = true;
+      legacyPayload.deleted_at = nowIso;
       if (params.imageKeys && params.imageKeys.length > 0) {
         const delRes = await deleteSupabaseImages(params.imageKeys);
         imagesDeleted = delRes.deleted;
       }
+      await admin.from('post_views').delete().eq('post_id', params.postId);
+      break;
+    case 'hide_views':
+      viewsHidden = true;
+      break;
+    case 'reveal_views':
+      viewsHidden = false;
+      break;
+    case 'set_engagement':
+      if (params.fakeLikesOffset !== undefined) {
+        fakeLikesOffset = clampFakeOffset(params.fakeLikesOffset);
+      }
+      if (params.fakeDislikesOffset !== undefined) {
+        fakeDislikesOffset = clampFakeOffset(params.fakeDislikesOffset);
+      }
+      if (params.fakeViewsOffset !== undefined) {
+        fakeViewsOffset = clampFakeOffset(params.fakeViewsOffset);
+      }
+      if (params.viewsHidden !== undefined) {
+        viewsHidden = Boolean(params.viewsHidden);
+      }
       break;
   }
 
+  const fullPayload: Record<string, unknown> = {
+    ...legacyPayload,
+    fake_likes_offset: fakeLikesOffset,
+    fake_dislikes_offset: fakeDislikesOffset,
+    fake_views_offset: fakeViewsOffset,
+    views_hidden: viewsHidden,
+  };
+
   const { data, error } = await admin
     .from('post_moderation')
-    .upsert(base, { onConflict: 'post_id' })
+    .upsert(fullPayload, { onConflict: 'post_id' })
     .select('*')
     .single();
 
   if (error) {
+    const isBoostOrViewsAction =
+      params.action === 'hide_views' ||
+      params.action === 'reveal_views' ||
+      params.action === 'set_engagement';
+
+    if (isMissingRelationError(error) && !isBoostOrViewsAction) {
+      const { data: fbData, error: fbErr } = await admin
+        .from('post_moderation')
+        .upsert(legacyPayload, { onConflict: 'post_id' })
+        .select('*')
+        .single();
+      if (!fbErr) {
+        return { ok: true, row: fbData as PostModerationRow, imagesDeleted };
+      }
+    }
+
     return {
       ok: false,
       error: isMissingRelationError(error)
-        ? 'Run supabase/admin_control_center.sql in Supabase SQL Editor first.'
+        ? 'Run the updated supabase/admin_control_center.sql in Supabase SQL Editor first.'
         : error.message,
     };
   }
@@ -1532,3 +1755,153 @@ export function convertRecordsToCsv(rows: Array<Record<string, unknown>>): strin
   }
   return lines.join('\r\n');
 }
+
+// ---------------------------------------------------------------------------
+// Unique Post Views Tracking (1 Person = 1 View Only via Composite Key)
+// ---------------------------------------------------------------------------
+const fallbackViewsByPost = new Map<string, Set<string>>();
+
+function recordFallbackView(postId: string, viewerKey: string): { recorded: boolean; count: number } {
+  let set = fallbackViewsByPost.get(postId);
+  if (!set) {
+    set = new Set<string>();
+    fallbackViewsByPost.set(postId, set);
+  }
+  const before = set.size;
+  set.add(viewerKey);
+  return { recorded: set.size > before, count: set.size };
+}
+
+export async function deletePostViewsForPostIds(postIds: string[]): Promise<void> {
+  const cleanIds = postIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
+  if (cleanIds.length === 0) return;
+
+  for (const id of cleanIds) {
+    fallbackViewsByPost.delete(id);
+  }
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) return;
+  try {
+    await admin.from('post_views').delete().in('post_id', cleanIds);
+  } catch {
+    // non-fatal if table does not exist yet
+  }
+}
+
+export async function recordUniquePostView(
+  postId: string,
+  viewerKey: string
+): Promise<{ ok: boolean; recorded: boolean; trackedViews: number; schemaMissing?: boolean }> {
+  const cleanPostId = postId.trim();
+  const cleanViewer = viewerKey.trim().slice(0, 140);
+  if (!cleanPostId || !cleanViewer) {
+    return { ok: false, recorded: false, trackedViews: 0 };
+  }
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    const fb = recordFallbackView(cleanPostId, cleanViewer);
+    return { ok: true, recorded: fb.recorded, trackedViews: fb.count, schemaMissing: true };
+  }
+
+  try {
+    const { data: insertedRows, error: upsertErr } = await admin
+      .from('post_views')
+      .upsert(
+        { post_id: cleanPostId, visitor_id: cleanViewer },
+        { onConflict: 'post_id,visitor_id', ignoreDuplicates: true }
+      )
+      .select('post_id');
+
+    if (upsertErr) {
+      if (isMissingRelationError(upsertErr)) {
+        const fb = recordFallbackView(cleanPostId, cleanViewer);
+        return { ok: true, recorded: fb.recorded, trackedViews: fb.count, schemaMissing: true };
+      }
+      const fb = recordFallbackView(cleanPostId, cleanViewer);
+      return { ok: true, recorded: fb.recorded, trackedViews: fb.count };
+    }
+
+    const recorded = Array.isArray(insertedRows) && insertedRows.length > 0;
+    const { count, error: countErr } = await admin
+      .from('post_views')
+      .select('post_id', { count: 'exact', head: true })
+      .eq('post_id', cleanPostId);
+
+    if (countErr && isMissingRelationError(countErr)) {
+      const fb = recordFallbackView(cleanPostId, cleanViewer);
+      return { ok: true, recorded: fb.recorded, trackedViews: fb.count, schemaMissing: true };
+    }
+
+    const fallbackExtra = fallbackViewsByPost.get(cleanPostId)?.size || 0;
+    const trackedViews = Math.max(Number(count) || 0, fallbackExtra);
+    return { ok: true, recorded, trackedViews, schemaMissing: false };
+  } catch {
+    const fb = recordFallbackView(cleanPostId, cleanViewer);
+    return { ok: true, recorded: fb.recorded, trackedViews: fb.count, schemaMissing: true };
+  }
+}
+
+export async function getPostViewCountsMap(
+  postIds?: string[]
+): Promise<{ counts: Map<string, number>; schemaMissing: boolean }> {
+  const counts = new Map<string, number>();
+
+  const filterSet =
+    Array.isArray(postIds) && postIds.length > 0
+      ? new Set(postIds.filter((id) => typeof id === 'string' && id.trim().length > 0))
+      : null;
+
+  if (Array.isArray(postIds) && postIds.length === 0) {
+    return { counts, schemaMissing: false };
+  }
+
+  const mergeFallbackCounts = () => {
+    for (const [pid, viewers] of fallbackViewsByPost.entries()) {
+      if (filterSet && !filterSet.has(pid)) continue;
+      counts.set(pid, Math.max(counts.get(pid) || 0, viewers.size));
+    }
+  };
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) {
+    mergeFallbackCounts();
+    return { counts, schemaMissing: true };
+  }
+
+  try {
+    const pageSize = 1000;
+    const filterIds = filterSet ? Array.from(filterSet).slice(0, 200) : null;
+
+    for (let page = 0; page < 50; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      let query = admin.from('post_views').select('post_id').range(from, to);
+      if (filterIds) {
+        query = query.in('post_id', filterIds);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        mergeFallbackCounts();
+        return { counts, schemaMissing: isMissingRelationError(error) };
+      }
+
+      const rows = (data || []) as Array<{ post_id?: string }>;
+      for (const row of rows) {
+        if (!row.post_id) continue;
+        counts.set(row.post_id, (counts.get(row.post_id) || 0) + 1);
+      }
+
+      if (rows.length < pageSize) break;
+    }
+
+    mergeFallbackCounts();
+    return { counts, schemaMissing: false };
+  } catch {
+    mergeFallbackCounts();
+    return { counts, schemaMissing: true };
+  }
+}
+

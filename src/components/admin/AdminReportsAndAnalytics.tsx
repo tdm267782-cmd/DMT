@@ -4,6 +4,7 @@ import {
   BarChart3,
   CheckCircle2,
   Clock,
+  Eye,
   FileText,
   Flag,
   Heart,
@@ -348,9 +349,11 @@ export function AdminAnalyticsPanel({
         </div>
       </div>
 
-      {/* Posts & Likes Windows */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+      {/* Posts, Views & Likes Windows */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         {[
+          { label: 'Total Views', value: a.totalViews ?? 0, icon: Eye, color: 'text-blue-400' },
+          { label: `Views (${days}d)`, value: a.viewsInRange ?? 0, icon: Eye, color: 'text-purple-400' },
           { label: 'Posts (1h)', value: a.postsLastHour, icon: Clock, color: 'text-blue-400' },
           { label: 'Posts (7d)', value: a.postsLastWeek, icon: FileText, color: 'text-blue-400' },
           { label: 'Posts (30d)', value: a.postsLastMonth, icon: FileText, color: 'text-purple-400' },

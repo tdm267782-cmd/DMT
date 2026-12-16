@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Filter,
+  Heart,
   Loader2,
   MessageSquare,
   Pencil,
@@ -15,7 +16,9 @@ import {
   Search,
   Sparkles,
   Square,
+  ThumbsDown,
   Trash2,
+  TrendingUp,
   Users,
   X,
 } from 'lucide-react';
@@ -35,7 +38,7 @@ import {
 import { AdminQuickBanModal, type QuickBanDraft } from './AdminVisitorsAndBans';
 
 type PostFilter = 'all' | 'text' | 'image' | 'hidden' | 'pinned' | 'featured' | 'expired';
-type PostSort = 'newest' | 'oldest' | 'popular';
+type PostSort = 'newest' | 'oldest' | 'popular' | 'views';
 
 export function AdminPostsManager({
   posts,
@@ -69,6 +72,12 @@ export function AdminPostsManager({
   const [loadingComments, setLoadingComments] = useState(false);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const [boostTargetPost, setBoostTargetPost] = useState<AdminPostRecord | null>(null);
+  const [fakeLikesInput, setFakeLikesInput] = useState(0);
+  const [fakeViewsInput, setFakeViewsInput] = useState(0);
+  const [fakeDislikesInput, setFakeDislikesInput] = useState(0);
+  const [viewsHiddenInput, setViewsHiddenInput] = useState(false);
+  const [savingBoost, setSavingBoost] = useState(false);
 
   useEffect(() => {
     if (typeof initialSearch === 'string' && initialSearch.trim()) {
@@ -100,6 +109,7 @@ export function AdminPostsManager({
     rows.sort((a, b) => {
       if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       if (sort === 'popular') return b.engagementScore - a.engagementScore;
+      if (sort === 'views') return (b.viewsCount ?? 0) - (a.viewsCount ?? 0);
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
     return rows;
@@ -161,9 +171,58 @@ export function AdminPostsManager({
     }
   }
 
+  function openBoostModal(post: AdminPostRecord) {
+    setBoostTargetPost(post);
+    setFakeLikesInput(Math.max(0, Number(post.fakeLikesOffset || 0)));
+    setFakeViewsInput(Math.max(0, Number(post.fakeViewsOffset || 0)));
+    setFakeDislikesInput(Math.max(0, Number(post.fakeDislikesOffset || 0)));
+    setViewsHiddenInput(Boolean(post.viewsHidden));
+  }
+
+  async function handleSaveBoost(e: React.FormEvent) {
+    e.preventDefault();
+    if (!boostTargetPost || savingBoost) return;
+    setSavingBoost(true);
+    try {
+      const nextLikes = Math.max(0, Math.floor(Number(fakeLikesInput) || 0));
+      const nextDislikes = Math.max(0, Math.floor(Number(fakeDislikesInput) || 0));
+      const nextViews = Math.max(0, Math.floor(Number(fakeViewsInput) || 0));
+      await moderateAdminPosts({
+        postId: boostTargetPost.id,
+        action: 'set_engagement',
+        fakeLikesOffset: nextLikes,
+        fakeDislikesOffset: nextDislikes,
+        fakeViewsOffset: nextViews,
+        viewsHidden: viewsHiddenInput,
+      });
+      onToast(
+        'success',
+        `Saved post boosts (+${nextViews} views, +${nextLikes} likes, +${nextDislikes} dislikes${
+          viewsHiddenInput ? ', views hidden' : ', views visible'
+        }).`
+      );
+      setBoostTargetPost(null);
+      await onReload();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to save post boosts.');
+    } finally {
+      setSavingBoost(false);
+    }
+  }
+
   async function runSingleAction(
     post: AdminPostRecord,
-    action: 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'edit' | 'delete',
+    action:
+      | 'hide'
+      | 'restore'
+      | 'pin'
+      | 'unpin'
+      | 'feature'
+      | 'unfeature'
+      | 'edit'
+      | 'delete'
+      | 'hide_views'
+      | 'reveal_views',
     editedContent?: string
   ) {
     setBusyAction(`${post.id}:${action}`);
@@ -177,7 +236,11 @@ export function AdminPostsManager({
         'success',
         action === 'delete'
           ? `Post deleted permanently (${res.imagesDeleted} image(s) cleaned).`
-          : `Post updated (${action}).`
+          : action === 'hide_views'
+            ? 'Views hidden from public visitors on this post.'
+            : action === 'reveal_views'
+              ? 'Views revealed to public visitors on this post.'
+              : `Post updated (${action}).`
       );
       if (action === 'edit') setEditingPostId(null);
       if (action === 'delete' && inspectedPost?.id === post.id) setInspectedPost(null);
@@ -190,7 +253,16 @@ export function AdminPostsManager({
   }
 
   async function runBulkAction(
-    action: 'hide' | 'restore' | 'pin' | 'unpin' | 'feature' | 'unfeature' | 'delete'
+    action:
+      | 'hide'
+      | 'restore'
+      | 'pin'
+      | 'unpin'
+      | 'feature'
+      | 'unfeature'
+      | 'hide_views'
+      | 'reveal_views'
+      | 'delete'
   ) {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
@@ -201,7 +273,7 @@ export function AdminPostsManager({
         const res = await moderateAdminPosts({ postIds: ids, action });
         onToast(
           'success',
-          `${res.updatedCount} post(s) updated (${action}).${
+          `${res.updatedCount} post(s) updated (${action.replace('_', ' ')}).${
             res.imagesDeleted > 0 ? ` ${res.imagesDeleted} image(s) removed.` : ''
           }`
         );
@@ -310,6 +382,7 @@ export function AdminPostsManager({
             <option value="newest">Sort: Newest</option>
             <option value="oldest">Sort: Oldest</option>
             <option value="popular">Sort: Most Popular</option>
+            <option value="views">Sort: Most Viewed</option>
           </select>
         </div>
       </div>
@@ -337,19 +410,30 @@ export function AdminPostsManager({
             {selectedIds.size} selected
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['hide', 'restore', 'pin', 'unpin', 'feature', 'delete'] as const).map((action) => (
+            {(
+              [
+                { id: 'hide', label: 'Hide' },
+                { id: 'restore', label: 'Restore' },
+                { id: 'pin', label: 'Pin' },
+                { id: 'unpin', label: 'Unpin' },
+                { id: 'feature', label: 'Feature' },
+                { id: 'hide_views', label: 'Hide Views' },
+                { id: 'reveal_views', label: 'Reveal Views' },
+                { id: 'delete', label: 'Delete' },
+              ] as const
+            ).map((action) => (
               <button
-                key={action}
+                key={action.id}
                 type="button"
                 disabled={Boolean(busyAction)}
-                onClick={() => void runBulkAction(action)}
-                className={`px-2.5 py-1.5 rounded-lg font-semibold capitalize transition-colors disabled:opacity-50 ${
-                  action === 'delete'
+                onClick={() => void runBulkAction(action.id)}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold transition-colors disabled:opacity-50 ${
+                  action.id === 'delete'
                     ? 'bg-rose-600 hover:bg-rose-500 text-white'
                     : 'bg-[#0F172A] border border-white/10 hover:border-blue-400 text-slate-200'
                 }`}
               >
-                {action}
+                {action.label}
               </button>
             ))}
           </div>
@@ -422,6 +506,18 @@ export function AdminPostsManager({
                           {post.isHidden && (
                             <span className="text-[10px] font-semibold uppercase text-amber-400">
                               Hidden
+                            </span>
+                          )}
+                          {post.viewsHidden && (
+                            <span className="text-[10px] font-semibold uppercase text-slate-300 bg-slate-700/60 px-1.5 py-0.5 rounded">
+                              Views Hidden
+                            </span>
+                          )}
+                          {((post.fakeViewsOffset ?? 0) > 0 ||
+                            (post.fakeLikesOffset ?? 0) > 0 ||
+                            (post.fakeDislikesOffset ?? 0) > 0) && (
+                            <span className="text-[10px] font-semibold uppercase text-blue-300 bg-blue-500/15 px-1.5 py-0.5 rounded font-mono-tabular">
+                              Fake +{post.fakeViewsOffset ?? 0}V / +{post.fakeLikesOffset ?? 0}L / +{post.fakeDislikesOffset ?? 0}D
                             </span>
                           )}
                           {post.isExpired && (
@@ -530,8 +626,8 @@ export function AdminPostsManager({
                             Expires: {post.hasExpiry ? formatAdminDate(post.expiresAt) : 'Permanent'}
                           </span>
                           <span>
-                            {post.likesCount} likes · {post.dislikesCount} dislikes ·{' '}
-                            {post.commentsCount} comments
+                            {(post.viewsCount ?? 0).toLocaleString()} views · {post.likesCount} likes ·{' '}
+                            {post.dislikesCount} dislikes · {post.commentsCount} comments
                           </span>
                         </div>
                       </div>
@@ -546,6 +642,41 @@ export function AdminPostsManager({
                       >
                         <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
                         <span>Details</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openBoostModal(post)}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-xs font-medium inline-flex items-center gap-1"
+                        title="Add fake likes, views, or dislikes"
+                      >
+                        <TrendingUp className="w-3.5 h-3.5" />
+                        <span>Boost Stats</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() =>
+                          void runSingleAction(post, post.viewsHidden ? 'reveal_views' : 'hide_views')
+                        }
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 ${
+                          post.viewsHidden
+                            ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300'
+                            : 'bg-white/[0.05] hover:bg-white/[0.1] text-slate-300'
+                        }`}
+                        title={
+                          post.viewsHidden
+                            ? 'Reveal views counter on this post'
+                            : 'Hide views counter on this post'
+                        }
+                      >
+                        {post.viewsHidden ? (
+                          <Eye className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        )}
+                        <span>{post.viewsHidden ? 'Reveal Views' : 'Hide Views'}</span>
                       </button>
 
                       <button
@@ -652,7 +783,9 @@ export function AdminPostsManager({
                   Post Details · {inspectedPost.authorAlias}
                 </h3>
                 <p className="text-[11px] font-mono-tabular text-slate-400 break-all">
-                  Post ID: {inspectedPost.id} · Created {formatAdminDate(inspectedPost.createdAt)}
+                  Post ID: {inspectedPost.id} · Created {formatAdminDate(inspectedPost.createdAt)} ·{' '}
+                  {(inspectedPost.viewsCount ?? 0).toLocaleString()} views · {inspectedPost.likesCount} likes ·{' '}
+                  {inspectedPost.commentsCount} comments
                 </p>
               </div>
               <button
@@ -822,6 +955,171 @@ export function AdminPostsManager({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Boost Fake Engagement & Views Visibility Modal */}
+      {boostTargetPost && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+        >
+          <form
+            onSubmit={handleSaveBoost}
+            className="w-full max-w-lg rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl overflow-hidden"
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.08] flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <TrendingUp className="w-4 h-4 text-blue-400" />
+                  <span>Boost Engagement & Views</span>
+                </h3>
+                <p className="text-[11px] font-mono-tabular text-slate-400 truncate">
+                  {boostTargetPost.authorAlias} · Post #{boostTargetPost.id.slice(0, 12)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBoostTargetPost(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4 text-xs">
+              {(
+                [
+                  {
+                    label: 'Fake Views Added',
+                    icon: Eye,
+                    accent: 'text-blue-400',
+                    real: boostTargetPost.realViewsCount ?? boostTargetPost.viewsCount ?? 0,
+                    value: fakeViewsInput,
+                    setValue: setFakeViewsInput,
+                    presets: [50, 250, 1000, 5000],
+                  },
+                  {
+                    label: 'Fake Likes Added',
+                    icon: Heart,
+                    accent: 'text-emerald-400',
+                    real: boostTargetPost.realLikesCount ?? boostTargetPost.likesCount ?? 0,
+                    value: fakeLikesInput,
+                    setValue: setFakeLikesInput,
+                    presets: [10, 50, 100, 500],
+                  },
+                  {
+                    label: 'Fake Dislikes Added',
+                    icon: ThumbsDown,
+                    accent: 'text-amber-400',
+                    real: boostTargetPost.realDislikesCount ?? boostTargetPost.dislikesCount ?? 0,
+                    value: fakeDislikesInput,
+                    setValue: setFakeDislikesInput,
+                    presets: [5, 25, 50, 100],
+                  },
+                ] as const
+              ).map((metric) => {
+                const Icon = metric.icon;
+                const safeVal = Math.max(0, Math.floor(Number(metric.value) || 0));
+                const publicTotal = metric.real + safeVal;
+                return (
+                  <div
+                    key={metric.label}
+                    className="rounded-xl bg-[#090D16] border border-white/[0.06] p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5">
+                        <Icon className={`w-3.5 h-3.5 ${metric.accent}`} />
+                        <span>{metric.label}</span>
+                      </span>
+                      <span className="text-[11px] font-mono-tabular text-slate-400">
+                        Real: {metric.real.toLocaleString()} · Public Total:{' '}
+                        <strong className="text-slate-100">{publicTotal.toLocaleString()}</strong>
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000000}
+                        value={metric.value}
+                        onChange={(e) =>
+                          metric.setValue(Math.max(0, Math.floor(Number(e.target.value) || 0)))
+                        }
+                        className="w-28 h-9 rounded-lg bg-[#0F172A] border border-white/15 px-3 text-slate-100 font-mono-tabular focus:outline-none focus:border-blue-500"
+                      />
+                      <div className="flex flex-wrap items-center gap-1">
+                        {metric.presets.map((inc) => (
+                          <button
+                            key={inc}
+                            type="button"
+                            onClick={() => metric.setValue((prev) => Math.max(0, prev + inc))}
+                            className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-blue-500/20 hover:text-blue-200 text-slate-300 font-mono-tabular text-[11px]"
+                          >
+                            +{inc}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => metric.setValue(0)}
+                          className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-rose-500/20 hover:text-rose-200 text-slate-400 text-[11px]"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="rounded-xl bg-[#090D16] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-100">
+                    {viewsHiddenInput ? 'Views Hidden on This Post' : 'Views Visible on This Post'}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Hide or reveal the views counter for normal visitors on this post.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!viewsHiddenInput}
+                  onClick={() => setViewsHiddenInput((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors ${
+                    !viewsHiddenInput ? 'bg-blue-600' : 'bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white transition ${
+                      !viewsHiddenInput ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.08] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBoostTargetPost(null)}
+                disabled={savingBoost}
+                className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingBoost}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {savingBoost && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Save Boosts & Visibility</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
