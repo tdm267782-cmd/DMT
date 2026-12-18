@@ -1,4 +1,10 @@
-export type FeedSort = 'relevant' | 'newest' | 'popular' | 'most_liked' | 'most_commented';
+export type FeedSort =
+  | 'relevant'
+  | 'newest'
+  | 'popular'
+  | 'most_liked'
+  | 'most_commented'
+  | 'saved';
 export type FeedTab = 'home' | 'write' | 'community' | 'notifications';
 export type ReactionType = 'like' | 'dislike';
 export type PostType = 'text' | 'photo' | 'text_photo';
@@ -9,6 +15,21 @@ export type ReportReason =
   | 'spam'
   | 'nsfw'
   | 'other';
+
+export interface PostPoll {
+  question: string;
+  options: string[];
+  counts: number[];
+  totalVotes: number;
+  userVoteIndex: number | null;
+}
+
+export interface CommentPreview {
+  id: string;
+  authorAlias: string;
+  content: string;
+  createdAt: string;
+}
 
 export interface Post {
   id: string;
@@ -21,6 +42,8 @@ export interface Post {
   isPinned?: boolean;
   pinnedAt?: Date | null;
   isFeatured?: boolean;
+  isOfficial?: boolean;
+  poll?: PostPoll | null;
   content: string;
   images: string[];
   imageKeys: string[];
@@ -87,6 +110,8 @@ export interface SiteConfig {
   announcementBanner: string;
   announcementStartAt: string | null;
   announcementEndAt: string | null;
+  composerNoticeEnabled?: boolean;
+  composerNoticeText?: string;
   enableTextPosts: boolean;
   enableImagePosts: boolean;
   enableComments: boolean;
@@ -103,6 +128,7 @@ export interface SiteConfig {
   maxImagesPerPost: number;
   postRetentionDays: number;
   guidelines: string[];
+  watchlistKeywords?: string[];
   updatedAt: Date | null;
 }
 
@@ -111,11 +137,14 @@ export interface ModerationOverlays {
   deletedPostIds: string[];
   pinnedPostIds: string[];
   featuredPostIds: string[];
+  officialPostIds?: string[];
   editedPosts: Record<string, { content: string; editedAt: string | null }>;
+  editedTopics?: Record<string, string[]>;
   postBoosts?: Record<
     string,
     { likes: number; dislikes: number; views: number; viewsHidden: boolean }
   >;
+  postPolls?: Record<string, PostPoll>;
   hiddenCommentIds: string[];
   deletedCommentIds: string[];
 }

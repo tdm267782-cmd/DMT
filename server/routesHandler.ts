@@ -68,11 +68,14 @@ import {
   relayUploadToSupabase,
 } from './supabase.ts';
 import {
+  castPostPollVote,
   convertRecordsToCsv,
   createModerationReport,
   createVisitorBanOrKick,
+  deduplicateVisitorsByPerson,
   getCommentModerationMap,
   getPostModerationMap,
+  getPostPollsSummary,
   getPostViewCountsMap,
   getSiteControls,
   getSupabaseStorageUsage,
@@ -86,7 +89,11 @@ import {
   probeAdminSupabaseSchema,
   recordUniquePostView,
   recordVisitorHeartbeat,
+  registerPostOwnershipAndExtras,
+  resolveEditablePostIdsForIp,
   sanitizeControlsPatch,
+  saveAuthorDeleteOverlay,
+  saveAuthorEditOverlay,
   saveSiteControls,
   updateModerationReportStatus,
   updateOrRevokeVisitorBan,
@@ -106,6 +113,14 @@ export type ApiIncomingMessage = IncomingMessage & {
 
 let bucketInitialized = false;
 const VISITOR_TS_COOKIE = 'dm_vis_ts';
+const COMMENT_PREVIEW_CACHE_TTL_MS = 30_000;
+const commentPreviewCache = new Map<
+  string,
+  {
+    fetchedAt: number;
+    preview: { id: string; authorAlias: string; content: string; createdAt: string } | null;
+  }
+>();
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
   res.statusCode = statusCode;
@@ -269,6 +284,8 @@ function mapControlsForPublic(controls: Awaited<ReturnType<typeof getSiteControl
     announcementBanner: announcementActive ? controls.announcementBanner : '',
     announcementStartAt: controls.announcementStartAt,
     announcementEndAt: controls.announcementEndAt,
+    composerNoticeEnabled: !effective.active && controls.composerNoticeEnabled,
+    composerNoticeText: !effective.active ? controls.composerNoticeText : '',
     enableTextPosts: controls.enableTextPosts,
     enableImagePosts: controls.enableImagePosts,
     enableComments: controls.enableComments,
@@ -324,18 +341,29 @@ export async function handleApiRequest(
       const visitorId = getVisitorIdFromReq(req, undefined, searchParams);
       const ipHash = hashClientIp(getTrustedClientIp(req));
       const sessionIssuedAtMs = getSessionIssuedAtMs(req);
+      const rawVoter = parseNamedCookie(req, VOTER_COOKIE_NAME);
+      const voterId = verifySignedVoterToken(rawVoter);
+      const callerVoterKey =
+        ipHash !== 'unknown'
+          ? `ip_${ipHash}`
+          : visitorId || (voterId ? `voter_${voterId}` : null);
 
-      const [postModMap, commentModMap, restriction] = await Promise.all([
-        getPostModerationMap(),
-        getCommentModerationMap(),
-        checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs }),
-      ]);
+      const [postModMap, commentModMap, restriction, postsForOwnership, visitorSessionsForOwnership] =
+        await Promise.all([
+          getPostModerationMap(),
+          getCommentModerationMap(),
+          checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs }),
+          ipHash !== 'unknown' ? listFirestorePostsRest() : Promise.resolve([]),
+          ipHash !== 'unknown' ? listVisitorSessions(500) : Promise.resolve({ visitors: [] }),
+        ]);
 
       const hiddenPostIds: string[] = [];
       const deletedPostIds: string[] = [];
       const pinnedPostIds: string[] = [];
       const featuredPostIds: string[] = [];
+      const officialPostIds: string[] = [];
       const editedPosts: Record<string, { content: string; editedAt: string | null }> = {};
+      const editedTopics: Record<string, string[]> = {};
       const postBoosts: Record<
         string,
         { likes: number; dislikes: number; views: number; viewsHidden: boolean }
@@ -346,8 +374,12 @@ export async function handleApiRequest(
         else if (row.is_hidden) hiddenPostIds.push(row.post_id);
         if (row.is_pinned && !row.is_deleted && !row.is_hidden) pinnedPostIds.push(row.post_id);
         if (row.is_featured && !row.is_deleted && !row.is_hidden) featuredPostIds.push(row.post_id);
+        if (row.is_official && !row.is_deleted && !row.is_hidden) officialPostIds.push(row.post_id);
         if (row.edited_content !== null) {
           editedPosts[row.post_id] = { content: row.edited_content, editedAt: row.edited_at };
+        }
+        if (Array.isArray(row.edited_topics) && row.edited_topics.length > 0) {
+          editedTopics[row.post_id] = row.edited_topics;
         }
         const fakeLikes = Math.max(0, Number(row.fake_likes_offset || 0));
         const fakeDislikes = Math.max(0, Number(row.fake_dislikes_offset || 0));
@@ -370,16 +402,32 @@ export async function handleApiRequest(
         else if (row.is_hidden) hiddenCommentIds.push(row.comment_id);
       }
 
+      const [postPolls, editablePostIds] = await Promise.all([
+        getPostPollsSummary({ postModMap, callerVoterKey }),
+        Promise.resolve(
+          resolveEditablePostIdsForIp({
+            ipHash,
+            posts: postsForOwnership,
+            postModMap,
+            visitorSessions: visitorSessionsForOwnership.visitors,
+          })
+        ),
+      ]);
+
       sendJson(res, 200, {
         ok: true,
         config: mapControlsForPublic(controls),
+        editablePostIds,
         moderationOverlays: {
           hiddenPostIds,
           deletedPostIds,
           pinnedPostIds,
           featuredPostIds,
+          officialPostIds,
           editedPosts,
+          editedTopics,
           postBoosts,
+          postPolls,
           hiddenCommentIds,
           deletedCommentIds,
         },
@@ -969,11 +1017,15 @@ export async function handleApiRequest(
       const visitorId = getVisitorIdFromReq(req, body);
       const rawVoter = parseNamedCookie(req, VOTER_COOKIE_NAME);
       const voterId = verifySignedVoterToken(rawVoter);
-      const viewerKey = visitorId
-        ? visitorId
-        : voterId
-          ? `voter_${voterId}`
-          : `ip_${hashClientIp(`${rawIp}|${String(req.headers['user-agent'] || '').slice(0, 80)}`)}`;
+      // 1 person (by IP across phone/laptop) = 1 view only; fallback to visitor/voter cookie if IP unknown
+      const viewerKey =
+        ipHash !== 'unknown'
+          ? `ip_${ipHash}`
+          : visitorId
+            ? visitorId
+            : voterId
+              ? `voter_${voterId}`
+              : `ua_${hashClientIp(`${rawIp}|${String(req.headers['user-agent'] || '').slice(0, 80)}`)}`;
 
       const viewRes = await recordUniquePostView(postId, viewerKey);
       sendJson(res, 200, {
@@ -1011,6 +1063,389 @@ export async function handleApiRequest(
         trackedCounts[id] = countsRes.counts.get(id) || 0;
       }
       sendJson(res, 200, { ok: true, trackedCounts });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Post Ownership Registration, Polls, Cross-Device Edit/Delete & Previews
+    // -------------------------------------------------------------------------
+    if (route === '/api/posts/register' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+        sendJson(res, 400, { error: 'Invalid post ID.' });
+        return;
+      }
+
+      const rawIp = getTrustedClientIp(req);
+      const ipHash = hashClientIp(rawIp);
+      const visitorId = getVisitorIdFromReq(req, body);
+
+      const [{ controls }, restriction] = await Promise.all([
+        getSiteControls(),
+        checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
+      ]);
+
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+      if (restriction.restricted) {
+        sendJson(res, 403, { error: restriction.reason || 'Access restricted.' });
+        return;
+      }
+
+      const authorKeyHash = typeof body.authorKeyHash === 'string' ? body.authorKeyHash.trim() : null;
+      const pollQuestion = typeof body.pollQuestion === 'string' ? body.pollQuestion.trim() : null;
+      const pollOptions = Array.isArray(body.pollOptions)
+        ? body.pollOptions.map((o) => String(o || '').trim()).filter(Boolean).slice(0, 4)
+        : null;
+
+      await registerPostOwnershipAndExtras({
+        postId,
+        authorIpHash: ipHash,
+        authorKeyHash,
+        pollQuestion,
+        pollOptions,
+      });
+
+      sendJson(res, 200, { ok: true, postId });
+      return;
+    }
+
+    if (route === '/api/posts/poll/vote' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId.trim() : '';
+      const optionIndex = Number(body.optionIndex);
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId) || !Number.isInteger(optionIndex)) {
+        sendJson(res, 400, { error: 'Invalid poll vote payload.' });
+        return;
+      }
+
+      const rawIp = getTrustedClientIp(req);
+      const ipHash = hashClientIp(rawIp);
+      const visitorId = getVisitorIdFromReq(req, body);
+
+      const [{ controls }, restriction, postModMap] = await Promise.all([
+        getSiteControls(),
+        checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
+        getPostModerationMap(),
+      ]);
+
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+      if (restriction.restricted) {
+        sendJson(res, 403, { error: restriction.reason || 'Access restricted.' });
+        return;
+      }
+
+      const limitCheck = checkRateLimit(
+        'poll-vote',
+        ipHash !== 'unknown' ? ipHash : hashIp(rawIp),
+        60,
+        5 * 60 * 1000
+      );
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, { error: `Too many poll votes. Try again in ${limitCheck.retryAfterSec}s.` });
+        return;
+      }
+
+      const rawVoter = parseNamedCookie(req, VOTER_COOKIE_NAME);
+      const voterId = verifySignedVoterToken(rawVoter);
+      const voterKey =
+        ipHash !== 'unknown'
+          ? `ip_${ipHash}`
+          : visitorId || (voterId ? `voter_${voterId}` : `ua_${hashIp(rawIp)}`);
+
+      const voted = await castPostPollVote({
+        postId,
+        voterKey,
+        optionIndex,
+        postModMap,
+      });
+
+      if (!voted.ok || !voted.poll) {
+        sendJson(res, 400, { error: voted.error || 'Unable to record vote.' });
+        return;
+      }
+
+      sendJson(res, 200, { ok: true, postId, poll: voted.poll });
+      return;
+    }
+
+    if (route === '/api/posts/author-edit' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+        sendJson(res, 400, { error: 'Invalid post ID.' });
+        return;
+      }
+
+      const rawIp = getTrustedClientIp(req);
+      const ipHash = hashClientIp(rawIp);
+      const visitorId = getVisitorIdFromReq(req, body);
+
+      const [{ controls }, restriction] = await Promise.all([
+        getSiteControls(),
+        checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
+      ]);
+
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+      if (restriction.restricted) {
+        sendJson(res, 403, { error: restriction.reason || 'Access restricted.' });
+        return;
+      }
+
+      const limitCheck = checkRateLimit(
+        'author-edit',
+        ipHash !== 'unknown' ? ipHash : hashIp(rawIp),
+        20,
+        10 * 60 * 1000
+      );
+      if (!limitCheck.allowed) {
+        sendJson(res, 429, { error: `Too many edit attempts. Try again in ${limitCheck.retryAfterSec}s.` });
+        return;
+      }
+
+      const [postsRaw, postModMap, visitorSessionsRes] = await Promise.all([
+        listFirestorePostsRest(),
+        getPostModerationMap(),
+        ipHash !== 'unknown' ? listVisitorSessions(500) : Promise.resolve({ visitors: [] }),
+      ]);
+      const targetPost = postsRaw.find((p) => p.id === postId);
+      const mod = postModMap.get(postId);
+      if (!targetPost || targetPost.status === 'removed' || mod?.is_deleted) {
+        sendJson(res, 404, { error: 'Post not found.' });
+        return;
+      }
+
+      const authorSecret = typeof body.authorSecret === 'string' ? body.authorSecret : '';
+      let authorized = false;
+      if (authorSecret.length >= 16 && targetPost.authorKeyHash.length === 64) {
+        const providedHash = crypto.createHash('sha256').update(authorSecret).digest('hex');
+        authorized = crypto.timingSafeEqual(
+          Buffer.from(targetPost.authorKeyHash),
+          Buffer.from(providedHash)
+        );
+      }
+
+      if (!authorized && ipHash !== 'unknown') {
+        const editableIds = resolveEditablePostIdsForIp({
+          ipHash,
+          posts: [targetPost],
+          postModMap,
+          visitorSessions: visitorSessionsRes.visitors,
+        });
+        authorized = editableIds.includes(postId);
+      }
+
+      if (!authorized) {
+        sendJson(res, 403, { error: 'You can only edit posts created from this browser or network IP.' });
+        return;
+      }
+
+      const rawContent = typeof body.content === 'string' ? body.content : '';
+      const validation = validateUserContent(rawContent, {
+        maxLength: controls.maxPostLength,
+        allowEmpty: targetPost.images.length > 0,
+        maxLinks: 6,
+        maxNewlines: 20,
+      });
+      if (!validation.ok) {
+        sendJson(res, 400, { error: validation.error || 'Invalid post content.' });
+        return;
+      }
+
+      const saved = await saveAuthorEditOverlay({
+        postId,
+        editedContent: validation.sanitized,
+        editedTopics: validation.topics,
+      });
+      if (!saved.ok) {
+        sendJson(res, 500, { error: saved.error || 'Unable to save post edits.' });
+        return;
+      }
+
+      try {
+        const db = await getAdminFirestoreDb();
+        if (db) {
+          const { FieldValue } = await import('firebase-admin/firestore');
+          await db.doc(`posts/${postId}`).update({
+            content: validation.sanitized,
+            topics: validation.topics,
+            isEdited: true,
+            editedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      } catch {
+        // Supabase overlay persists edit reliably
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        postId,
+        content: validation.sanitized,
+        topics: validation.topics,
+        editedAt: saved.editedAt,
+      });
+      return;
+    }
+
+    if (route === '/api/posts/author-delete' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const postId = typeof body.postId === 'string' ? body.postId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+        sendJson(res, 400, { error: 'Invalid post ID.' });
+        return;
+      }
+
+      const rawIp = getTrustedClientIp(req);
+      const ipHash = hashClientIp(rawIp);
+      const visitorId = getVisitorIdFromReq(req, body);
+
+      const [{ controls }, restriction] = await Promise.all([
+        getSiteControls(),
+        checkVisitorRestriction({ visitorId, ipHash, sessionIssuedAtMs: getSessionIssuedAtMs(req) }),
+      ]);
+
+      if (isEffectiveMaintenanceActive(controls).active) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+      if (restriction.restricted) {
+        sendJson(res, 403, { error: restriction.reason || 'Access restricted.' });
+        return;
+      }
+
+      const [postsRaw, postModMap, visitorSessionsRes] = await Promise.all([
+        listFirestorePostsRest(),
+        getPostModerationMap(),
+        ipHash !== 'unknown' ? listVisitorSessions(500) : Promise.resolve({ visitors: [] }),
+      ]);
+      const targetPost = postsRaw.find((p) => p.id === postId);
+      const mod = postModMap.get(postId);
+      if (!targetPost || targetPost.status === 'removed' || mod?.is_deleted) {
+        sendJson(res, 200, { ok: true, postId });
+        return;
+      }
+
+      const authorSecret = typeof body.authorSecret === 'string' ? body.authorSecret : '';
+      let authorized = false;
+      if (authorSecret.length >= 16 && targetPost.authorKeyHash.length === 64) {
+        const providedHash = crypto.createHash('sha256').update(authorSecret).digest('hex');
+        authorized = crypto.timingSafeEqual(
+          Buffer.from(targetPost.authorKeyHash),
+          Buffer.from(providedHash)
+        );
+      }
+
+      if (!authorized && ipHash !== 'unknown') {
+        const editableIds = resolveEditablePostIdsForIp({
+          ipHash,
+          posts: [targetPost],
+          postModMap,
+          visitorSessions: visitorSessionsRes.visitors,
+        });
+        authorized = editableIds.includes(postId);
+      }
+
+      if (!authorized) {
+        sendJson(res, 403, { error: 'You can only delete posts created from this browser or network IP.' });
+        return;
+      }
+
+      await saveAuthorDeleteOverlay({
+        postId,
+        imageKeys: targetPost.imageKeys,
+      });
+
+      try {
+        const db = await getAdminFirestoreDb();
+        if (db) {
+          await db.doc(`posts/${postId}`).delete();
+        }
+      } catch {
+        // Supabase overlay hides/deletes post reliably
+      }
+
+      sendJson(res, 200, { ok: true, postId });
+      return;
+    }
+
+    if (route === '/api/posts/comment-previews' && method === 'GET') {
+      const { controls } = await getSiteControls();
+      if (isEffectiveMaintenanceActive(controls).active || !controls.enablePublicFeed) {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+
+      const rawList = (searchParams.get('postIds') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => /^[a-zA-Z0-9_-]{1,128}$/.test(s));
+      const postIds = Array.from(new Set(rawList)).slice(0, 30);
+
+      if (postIds.length === 0) {
+        sendJson(res, 200, { ok: true, previews: {} });
+        return;
+      }
+
+      const nowMs = Date.now();
+      const previews: Record<
+        string,
+        { id: string; authorAlias: string; content: string; createdAt: string }
+      > = {};
+      const missingIds: string[] = [];
+
+      for (const pid of postIds) {
+        const cached = commentPreviewCache.get(pid);
+        if (cached && nowMs - cached.fetchedAt < COMMENT_PREVIEW_CACHE_TTL_MS) {
+          if (cached.preview) previews[pid] = cached.preview;
+        } else {
+          missingIds.push(pid);
+        }
+      }
+
+      if (missingIds.length > 0) {
+        const commentModMap = await getCommentModerationMap();
+        const batches = missingIds.slice(0, 20);
+        const fetched = await Promise.all(
+          batches.map(async (pid) => ({
+            postId: pid,
+            comments: await listPostCommentsRest(pid),
+          }))
+        );
+
+        for (const item of fetched) {
+          const visible = item.comments.filter((c) => {
+            const cm = commentModMap.get(c.id);
+            return !c.isRemoved && !cm?.is_hidden && !cm?.is_deleted && c.content.trim().length > 0;
+          });
+          // Prefer top-level comments sorted newest first, fallback to any latest visible comment
+          const topLevel = visible.filter((c) => !c.parentCommentId);
+          const pool = topLevel.length > 0 ? topLevel : visible;
+          pool.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          const picked = pool[0]
+            ? {
+                id: pool[0].id,
+                authorAlias: pool[0].authorAlias || 'Anonymous',
+                content: pool[0].content.slice(0, 180),
+                createdAt: pool[0].createdAt,
+              }
+            : null;
+          commentPreviewCache.set(item.postId, { fetchedAt: nowMs, preview: picked });
+          if (picked) {
+            previews[item.postId] = picked;
+          }
+        }
+      }
+
+      sendJson(res, 200, { ok: true, previews });
       return;
     }
 
@@ -1437,25 +1872,11 @@ export async function handleApiRequest(
           )
           .slice(0, 5);
 
-        const visitorLastSeenById = new Map<string, number>();
-        for (const fv of firestoreVisitors) {
-          if (!fv.visitorId) continue;
-          const ms = fv.lastSeen ? new Date(fv.lastSeen).getTime() : 0;
-          visitorLastSeenById.set(fv.visitorId, ms);
-        }
-        for (const sv of visitorSessionsRes.visitors) {
-          if (!sv.visitor_id) continue;
-          const ms = sv.last_seen ? new Date(sv.last_seen).getTime() : 0;
-          const prev = visitorLastSeenById.get(sv.visitor_id) || 0;
-          visitorLastSeenById.set(sv.visitor_id, Math.max(prev, ms));
-        }
-
-        let activeVisitorsNow = 0;
-        for (const lastSeenMs of visitorLastSeenById.values()) {
-          if (nowMs - lastSeenMs <= 3 * 60 * 1000) {
-            activeVisitorsNow += 1;
-          }
-        }
+        const dedupedVisitors = deduplicateVisitorsByPerson({
+          firestoreVisitors,
+          supabaseVisitors: visitorSessionsRes.visitors,
+          activeCutoffMs: nowMs - 3 * 60 * 1000,
+        });
 
         const effectiveMaint = isEffectiveMaintenanceActive(controlsRes.controls, nowMs);
 
@@ -1478,8 +1899,8 @@ export async function handleApiRequest(
             totalSubscribers: pushDiag.totalSubscribers,
             activeSubscribers: pushDiag.activeSubscribers,
             activeBans,
-            activeVisitorsNow,
-            totalTrackedVisitors: visitorLastSeenById.size,
+            activeVisitorsNow: dedupedVisitors.uniqueActiveCount,
+            totalTrackedVisitors: dedupedVisitors.uniqueTotalCount,
           },
           siteStatus: {
             maintenanceMode: controlsRes.controls.maintenanceMode,
@@ -1491,6 +1912,7 @@ export async function handleApiRequest(
             enableViews: controlsRes.controls.enableViews,
             enableNotifications: controlsRes.controls.enableNotifications,
             announcementActive: isAnnouncementCurrentlyActive(controlsRes.controls),
+            watchlistKeywords: controlsRes.controls.watchlistKeywords,
           },
           recentPosts,
           popularPosts,
@@ -1516,15 +1938,23 @@ export async function handleApiRequest(
       // 2. Posts Management
       // -----------------------------------------------------------------------
       if (route === '/api/admin/posts' && method === 'GET') {
-        const [postsRaw, postModMap, reportsRes, visitorSessionsRes, bansRes, viewCountsRes] =
-          await Promise.all([
-            listFirestorePostsRest(),
-            getPostModerationMap(),
-            listModerationReports(400),
-            listVisitorSessions(500),
-            listVisitorBans(300),
-            getPostViewCountsMap(),
-          ]);
+        const [
+          postsRaw,
+          postModMap,
+          reportsRes,
+          visitorSessionsRes,
+          bansRes,
+          viewCountsRes,
+          controlsRes,
+        ] = await Promise.all([
+          listFirestorePostsRest(),
+          getPostModerationMap(),
+          listModerationReports(400),
+          listVisitorSessions(500),
+          listVisitorBans(300),
+          getPostViewCountsMap(),
+          getSiteControls(),
+        ]);
 
         const reportCountsByPost = new Map<string, number>();
         for (const r of reportsRes.reports) {
@@ -1592,12 +2022,15 @@ export async function handleApiRequest(
             fakeDislikesOffset,
             fakeViewsOffset,
             viewsHidden: Boolean(mod?.views_hidden),
+            isOfficial: Boolean(mod?.is_official),
+            pollQuestion: mod?.poll_question || null,
+            pollOptions: Array.isArray(mod?.poll_options) ? mod.poll_options : null,
             likesCount,
             dislikesCount,
             viewsCount,
             engagementScore: likesCount * 2 + dislikesCount + p.commentsCount * 3,
             authorVisitorId: vis?.visitorId || null,
-            authorIpHash: vis?.ipHash || null,
+            authorIpHash: vis?.ipHash || mod?.author_ip_hash || null,
             authorIpHint: vis?.ipHint || null,
             authorDeviceBrowser: vis?.deviceBrowser || null,
             authorActiveBan: activeBan
@@ -1611,6 +2044,7 @@ export async function handleApiRequest(
               : null,
             originalContent: p.content,
             content: mod?.edited_content ?? p.content,
+            topics: Array.isArray(mod?.edited_topics) && mod.edited_topics.length > 0 ? mod.edited_topics : p.topics,
             isEdited: p.isEdited || (mod?.edited_content !== null && mod?.edited_content !== undefined),
             editedAt: mod?.edited_at || p.editedAt,
             isHidden: Boolean(mod?.is_hidden),
@@ -1625,7 +2059,11 @@ export async function handleApiRequest(
           };
         });
 
-        sendJson(res, 200, { ok: true, posts });
+        sendJson(res, 200, {
+          ok: true,
+          posts,
+          watchlistKeywords: controlsRes.controls.watchlistKeywords,
+        });
         return;
       }
 
@@ -1667,6 +2105,8 @@ export async function handleApiRequest(
           'hide_views',
           'reveal_views',
           'set_engagement',
+          'mark_official',
+          'unmark_official',
         ];
         if (typeof action !== 'string' || !allowedActions.includes(action as PostModerationAction)) {
           sendJson(res, 400, { error: 'Invalid moderation action.' });
@@ -1685,6 +2125,9 @@ export async function handleApiRequest(
         }
 
         const editedContent = typeof body.editedContent === 'string' ? body.editedContent : undefined;
+        const editedTopics = Array.isArray(body.editedTopics)
+          ? body.editedTopics.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 5)
+          : undefined;
         const moderationNote = typeof body.moderationNote === 'string' ? body.moderationNote : undefined;
         const fakeLikesOffset =
           body.fakeLikesOffset !== undefined ? Number(body.fakeLikesOffset) : undefined;
@@ -1704,6 +2147,7 @@ export async function handleApiRequest(
             postId: id,
             action: action as PostModerationAction,
             editedContent,
+            editedTopics,
             imageKeys: action === 'delete' && post ? post.imageKeys : undefined,
             moderationNote,
             fakeLikesOffset,
@@ -1976,14 +2420,29 @@ export async function handleApiRequest(
           });
         }
 
-        const visitors = Array.from(merged.values()).sort(
-          (a, b) => new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime()
-        );
+        const dedupedVisitors = deduplicateVisitorsByPerson({
+          firestoreVisitors: fsVisitors,
+          supabaseVisitors: supaVisRes.visitors,
+          activeCutoffMs: nowMs - 3 * 60 * 1000,
+        });
+
+        const visitors = Array.from(merged.values())
+          .map((v) => {
+            const pKey = dedupedVisitors.personKeyByVisitorId.get(v.visitorId) || `vis:${v.visitorId}`;
+            return {
+              ...v,
+              personKey: pKey,
+              linkedDeviceCount: dedupedVisitors.sessionsCountByPersonKey.get(pKey) || 1,
+            };
+          })
+          .sort((a, b) => new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime());
 
         sendJson(res, 200, {
           ok: true,
           schemaMissing: supaVisRes.schemaMissing,
           dbError: supaVisRes.dbError,
+          uniquePeopleCount: dedupedVisitors.uniqueTotalCount,
+          activePeopleCount: dedupedVisitors.uniqueActiveCount,
           visitors,
         });
         return;
@@ -2326,8 +2785,16 @@ export async function handleApiRequest(
           body.maintenanceScheduleEndTime !== undefined ||
           body.maintenanceScheduleTimezone !== undefined;
         const updatingViews = body.enableViews !== undefined;
+        const updatingWatchlist = body.watchlistKeywords !== undefined;
+        const updatingComposerNotice =
+          body.composerNoticeEnabled !== undefined || body.composerNoticeText !== undefined;
 
-        const saved = await saveSiteControls(patched.controls, { updatingSchedule, updatingViews });
+        const saved = await saveSiteControls(patched.controls, {
+          updatingSchedule,
+          updatingViews,
+          updatingWatchlist,
+          updatingComposerNotice,
+        });
         if (!saved.ok) {
           sendJson(res, 500, { error: saved.error || 'Unable to save controls.' });
           return;

@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   Ban,
   Bell,
+  Bookmark,
   EyeOff,
   Flame,
   Heart,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import type {
   AppNotification,
+  CommentPreview,
   FeedSort,
   FeedTab,
   ModerationOverlays,
@@ -47,8 +49,10 @@ import {
   DEFAULT_SITE_CONFIG,
   EMPTY_MODERATION_OVERLAYS,
   ensureVoterId,
+  fetchCommentPreviews,
   fetchCommunityStats,
   fetchMyPosts,
+  fetchPostsByIds,
   fetchPostsPage,
   fetchPublicRuntimeConfig,
   fetchServerHealth,
@@ -56,6 +60,8 @@ import {
   findUnavailablePostIds,
   heartbeatVisitorPresence,
   hydratePostsWithViews,
+  loadSavedPostIds,
+  toggleSavedPostId,
 } from '../lib/api';
 import { getAuthorKeyHash, getOrCreateVisitorId } from '../lib/identity';
 import {
@@ -103,6 +109,7 @@ const HOME_FILTERS: Array<{ id: FeedSort; label: string; icon: typeof Sparkles }
   { id: 'popular', label: 'Popular', icon: Flame },
   { id: 'most_liked', label: 'Most Liked', icon: Heart },
   { id: 'most_commented', label: 'Most Commented', icon: MessageSquare },
+  { id: 'saved', label: 'Saved', icon: Bookmark },
 ];
 
 export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
@@ -123,6 +130,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   const [myPosts, setMyPosts] = useState<Post[]>([]);
   const [loadingMyPosts, setLoadingMyPosts] = useState(false);
   const [authorKeyHash, setAuthorKeyHash] = useState('');
+  const [editablePostIds, setEditablePostIds] = useState<string[]>([]);
+
+  const [savedPostIds, setSavedPostIds] = useState<string[]>(() => loadSavedPostIds());
+  const [savedPosts, setSavedPosts] = useState<Post[]>([]);
+  const [loadingSaved, setLoadingSaved] = useState(false);
+  const [commentPreviews, setCommentPreviews] = useState<Record<string, CommentPreview>>({});
 
   const [singlePost, setSinglePost] = useState<Post | null>(null);
   const [singleLoading, setSingleLoading] = useState(false);
@@ -265,6 +278,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
       setSiteConfig(runtime.config);
       setModerationOverlays(runtime.moderationOverlays);
       setRestriction(runtime.restriction);
+      setEditablePostIds(runtime.editablePostIds);
     } finally {
       setConfigLoaded(true);
     }
@@ -692,6 +706,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   );
 
   const loadFeed = useCallback(async (mode: FeedSort) => {
+    if (mode === 'saved') return;
     setLoadingFeed(true);
     setFeedError(null);
     try {
@@ -707,12 +722,22 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }, []);
 
-  const loadMyPosts = useCallback(async (hash: string) => {
-    if (!hash) return;
+  const loadMyPosts = useCallback(async (hash: string, ipEditableIds: string[]) => {
+    if (!hash && ipEditableIds.length === 0) return;
     setLoadingMyPosts(true);
     try {
-      const mine = await fetchMyPosts(hash);
-      const hydrated = await hydratePostsWithViews(mine);
+      const [localMine, ipMine] = await Promise.all([
+        hash ? fetchMyPosts(hash) : Promise.resolve([]),
+        ipEditableIds.length > 0 ? fetchPostsByIds(ipEditableIds) : Promise.resolve([]),
+      ]);
+      const mergedMap = new Map<string, Post>();
+      for (const p of [...localMine, ...ipMine]) {
+        if (!mergedMap.has(p.id)) mergedMap.set(p.id, p);
+      }
+      const mergedList = Array.from(mergedMap.values()).sort(
+        (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+      );
+      const hydrated = await hydratePostsWithViews(mergedList);
       setMyPosts(hydrated);
     } catch {
       // keep existing local list if network momentarily fails
@@ -721,17 +746,37 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }, []);
 
-  useEffect(() => {
-    if (!postId && activeTab === 'home') {
-      void loadFeed(homeSort);
+  const loadSavedPostsList = useCallback(async (ids: string[]) => {
+    if (ids.length === 0) {
+      setSavedPosts([]);
+      return;
     }
-  }, [postId, activeTab, homeSort, loadFeed]);
+    setLoadingSaved(true);
+    try {
+      const fetched = await fetchPostsByIds(ids);
+      const hydrated = await hydratePostsWithViews(fetched);
+      setSavedPosts(hydrated);
+    } catch {
+      // keep existing saved list
+    } finally {
+      setLoadingSaved(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!postId && activeTab === 'write' && authorKeyHash) {
-      void loadMyPosts(authorKeyHash);
+    if (postId || activeTab !== 'home') return;
+    if (homeSort === 'saved') {
+      void loadSavedPostsList(savedPostIds);
+    } else {
+      void loadFeed(homeSort);
     }
-  }, [postId, activeTab, authorKeyHash, loadMyPosts]);
+  }, [postId, activeTab, homeSort, loadFeed, loadSavedPostsList, savedPostIds]);
+
+  useEffect(() => {
+    if (!postId && activeTab === 'write' && (authorKeyHash || editablePostIds.length > 0)) {
+      void loadMyPosts(authorKeyHash, editablePostIds);
+    }
+  }, [postId, activeTab, authorKeyHash, editablePostIds, loadMyPosts]);
 
   useEffect(() => {
     if (!postId && activeTab === 'community') {
@@ -786,9 +831,13 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     }
   }
 
+  const editablePostIdSet = useMemo(() => new Set(editablePostIds), [editablePostIds]);
+  const savedPostIdSet = useMemo(() => new Set(savedPostIds), [savedPostIds]);
+
   const displayedPosts = useMemo(() => {
+    const sourcePosts = homeSort === 'saved' ? savedPosts : posts;
     const q = searchQuery.trim().toLowerCase();
-    return applyModerationOverlaysToPosts(posts, moderationOverlays)
+    return applyModerationOverlaysToPosts(sourcePosts, moderationOverlays)
       .filter((p) => {
         if (selectedTopic && !p.topics.includes(selectedTopic)) {
           return false;
@@ -801,6 +850,9 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         );
       })
       .sort((a, b) => {
+        if (homeSort === 'saved') {
+          return b.createdAt.getTime() - a.createdAt.getTime();
+        }
         const aPinned = Boolean(a.isPinned);
         const bPinned = Boolean(b.isPinned);
         if (aPinned !== bPinned) return aPinned ? -1 : 1;
@@ -814,7 +866,23 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
         }
         return 0;
       });
-  }, [posts, moderationOverlays, searchQuery, selectedTopic]);
+  }, [homeSort, savedPosts, posts, moderationOverlays, searchQuery, selectedTopic]);
+
+  const fetchedPreviewIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!configLoaded || siteConfig.maintenanceMode) return;
+    const needIds = displayedPosts
+      .filter((p) => p.commentsCount > 0 && !fetchedPreviewIdsRef.current.has(p.id))
+      .map((p) => p.id)
+      .slice(0, 20);
+    if (needIds.length === 0) return;
+    for (const id of needIds) fetchedPreviewIdsRef.current.add(id);
+    void fetchCommentPreviews(needIds).then((previews) => {
+      if (Object.keys(previews).length > 0) {
+        setCommentPreviews((prev) => ({ ...prev, ...previews }));
+      }
+    });
+  }, [displayedPosts, configLoaded, siteConfig.maintenanceMode]);
 
   const visibleMyPosts = useMemo(
     () => applyModerationOverlaysToPosts(myPosts, moderationOverlays),
@@ -826,6 +894,14 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
     const [filtered] = applyModerationOverlaysToPosts([singlePost], moderationOverlays);
     return filtered || null;
   }, [singlePost, moderationOverlays]);
+
+  function handleToggleSavePost(targetPostId: string) {
+    const res = toggleSavedPostId(targetPostId);
+    setSavedPostIds(res.savedIds);
+    if (!res.saved) {
+      setSavedPosts((prev) => prev.filter((p) => p.id !== targetPostId));
+    }
+  }
 
   function handleLogoHomeRefresh() {
     setActiveTab('home');
@@ -1021,12 +1097,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
   function handlePostUpdated(updated: Post) {
     setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     setMyPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setSavedPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     if (singlePost?.id === updated.id) setSinglePost(updated);
   }
 
   function handlePostDeleted(deletedId: string) {
     setPosts((prev) => prev.filter((p) => p.id !== deletedId));
     setMyPosts((prev) => prev.filter((p) => p.id !== deletedId));
+    setSavedPosts((prev) => prev.filter((p) => p.id !== deletedId));
+    setEditablePostIds((prev) => prev.filter((id) => id !== deletedId));
     setActivePostsCount((c) => Math.max(0, c - 1));
     removeNotificationsForPost(deletedId);
     if (singlePost?.id === deletedId) {
@@ -1301,9 +1380,15 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                 <PostCard
                   post={effectiveSinglePost}
                   voterId={voterId}
-                  canManage={Boolean(
+                  isLocalAuthor={Boolean(
                     authorKeyHash && effectiveSinglePost.authorKeyHash === authorKeyHash
                   )}
+                  canManage={Boolean(
+                    (authorKeyHash && effectiveSinglePost.authorKeyHash === authorKeyHash) ||
+                      editablePostIdSet.has(effectiveSinglePost.id)
+                  )}
+                  isSaved={savedPostIdSet.has(effectiveSinglePost.id)}
+                  onToggleSave={handleToggleSavePost}
                   defaultExpandComments={true}
                   settings={moderationSettings}
                   moderationOverlays={moderationOverlays}
@@ -1384,6 +1469,25 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
               {/* Tab Views */}
               {activeTab === 'write' ? (
                 <div className="space-y-6">
+                  {siteConfig.composerNoticeEnabled !== false &&
+                    (siteConfig.composerNoticeText || '').trim() && (
+                      <div
+                        role="note"
+                        aria-label="Posting notice"
+                        className="rounded-xl bg-white dark:bg-[#151515] border border-[#B91C1C]/35 dark:border-[#EF4444]/35 px-4 py-3 flex items-start gap-2.5 text-xs text-zinc-800 dark:text-zinc-200 shadow-sm"
+                      >
+                        <Megaphone className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444] shrink-0 mt-0.5" />
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B91C1C] dark:text-[#EF4444]">
+                            Posting Notice
+                          </p>
+                          <p className="leading-relaxed whitespace-pre-wrap break-words">
+                            {(siteConfig.composerNoticeText || '').trim()}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                   {restriction.restricted && !restriction.kicked ? (
                     <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-7 text-center space-y-2">
                       <Ban className="w-6 h-6 text-[#B91C1C] dark:text-[#EF4444] mx-auto" />
@@ -1434,7 +1538,12 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                             key={post.id}
                             post={post}
                             voterId={voterId}
+                            isLocalAuthor={Boolean(
+                              authorKeyHash && post.authorKeyHash === authorKeyHash
+                            )}
                             canManage={true}
+                            isSaved={savedPostIdSet.has(post.id)}
+                            onToggleSave={handleToggleSavePost}
                             settings={moderationSettings}
                             moderationOverlays={moderationOverlays}
                             onTopicClick={handleTopicSelection}
@@ -1507,7 +1616,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                   )}
 
                   {/* Home Feed Stream */}
-                  {loadingFeed ? (
+                  {(homeSort === 'saved' ? loadingSaved : loadingFeed) ? (
                     <div className="space-y-4" aria-label="Loading feed">
                       {[0, 1, 2].map((i) => (
                         <div
@@ -1523,13 +1632,19 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                     </div>
                   ) : displayedPosts.length === 0 ? (
                     <div className="rounded-2xl bg-white dark:bg-[#151515] border border-zinc-200 dark:border-white/[0.08] p-8 text-center space-y-3">
-                      <p className="text-sm font-medium">No posts match your view yet.</p>
-                      <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
-                        {searchQuery || selectedTopic
-                          ? 'Try clearing your search or topic filter.'
-                          : 'Switch to Write a Post to publish the first post.'}
+                      <p className="text-sm font-medium">
+                        {homeSort === 'saved'
+                          ? 'No saved posts yet.'
+                          : 'No posts match your view yet.'}
                       </p>
-                      {!searchQuery && !selectedTopic && siteConfig.postingEnabled && (
+                      <p className="text-xs text-zinc-500 dark:text-[#A1A1AA]">
+                        {homeSort === 'saved'
+                          ? 'Tap the bookmark icon on any post to save it here on this device.'
+                          : searchQuery || selectedTopic
+                            ? 'Try clearing your search or topic filter.'
+                            : 'Switch to Write a Post to publish the first post.'}
+                      </p>
+                      {homeSort !== 'saved' && !searchQuery && !selectedTopic && siteConfig.postingEnabled && (
                         <button
                           type="button"
                           onClick={openWriteTab}
@@ -1547,7 +1662,16 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                           key={post.id}
                           post={post}
                           voterId={voterId}
-                          canManage={Boolean(authorKeyHash && post.authorKeyHash === authorKeyHash)}
+                          isLocalAuthor={Boolean(
+                            authorKeyHash && post.authorKeyHash === authorKeyHash
+                          )}
+                          canManage={Boolean(
+                            (authorKeyHash && post.authorKeyHash === authorKeyHash) ||
+                              editablePostIdSet.has(post.id)
+                          )}
+                          isSaved={savedPostIdSet.has(post.id)}
+                          onToggleSave={handleToggleSavePost}
+                          commentPreview={commentPreviews[post.id] || null}
                           settings={moderationSettings}
                           moderationOverlays={moderationOverlays}
                           onTopicClick={handleTopicSelection}
@@ -1557,7 +1681,7 @@ export function UnifiedFeedApp({ theme, onToggleTheme }: UnifiedFeedAppProps) {
                         />
                       ))}
 
-                      {hasMore && !searchQuery && !selectedTopic && (
+                      {homeSort !== 'saved' && hasMore && !searchQuery && !selectedTopic && (
                         <div className="flex justify-center pt-2">
                           <button
                             type="button"

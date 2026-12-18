@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS public.site_controls (
   announcement_message text NOT NULL DEFAULT '',
   announcement_start_at timestamptz,
   announcement_end_at timestamptz,
+  composer_notice_enabled boolean NOT NULL DEFAULT true,
+  composer_notice_text text NOT NULL DEFAULT 'Speak freely, stay respectful, and never share private details, phone numbers, or personal addresses.',
   enable_text_posts boolean NOT NULL DEFAULT true,
   enable_image_posts boolean NOT NULL DEFAULT true,
   enable_comments boolean NOT NULL DEFAULT true,
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS public.site_controls (
   max_images_per_post integer NOT NULL DEFAULT 3,
   post_retention_days integer NOT NULL DEFAULT 30,
   guidelines jsonb NOT NULL DEFAULT '["No harassment, threats, hate speech, or targeted bullying.","Never share private personal details, addresses, or phone numbers.","Text-only posts stay permanently; photo posts purge after 30 days.","Rate limits and spam filters protect against flooding and abuse."]'::jsonb,
+  watchlist_keywords jsonb NOT NULL DEFAULT '[]'::jsonb,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -46,7 +49,10 @@ ALTER TABLE public.site_controls
   ADD COLUMN IF NOT EXISTS maintenance_schedule_start_time text NOT NULL DEFAULT '00:00',
   ADD COLUMN IF NOT EXISTS maintenance_schedule_end_time text NOT NULL DEFAULT '06:00',
   ADD COLUMN IF NOT EXISTS maintenance_schedule_timezone text NOT NULL DEFAULT 'UTC',
-  ADD COLUMN IF NOT EXISTS enable_views boolean NOT NULL DEFAULT true;
+  ADD COLUMN IF NOT EXISTS composer_notice_enabled boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS composer_notice_text text NOT NULL DEFAULT 'Speak freely, stay respectful, and never share private details, phone numbers, or personal addresses.',
+  ADD COLUMN IF NOT EXISTS enable_views boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS watchlist_keywords jsonb NOT NULL DEFAULT '[]'::jsonb;
 
 INSERT INTO public.site_controls (id) VALUES ('default') ON CONFLICT (id) DO NOTHING;
 
@@ -118,6 +124,7 @@ CREATE TABLE IF NOT EXISTS public.post_moderation (
   is_featured boolean NOT NULL DEFAULT false,
   featured_at timestamptz,
   edited_content text,
+  edited_topics jsonb,
   edited_at timestamptz,
   is_deleted boolean NOT NULL DEFAULT false,
   deleted_at timestamptz,
@@ -125,18 +132,33 @@ CREATE TABLE IF NOT EXISTS public.post_moderation (
   fake_dislikes_offset integer NOT NULL DEFAULT 0,
   fake_views_offset integer NOT NULL DEFAULT 0,
   views_hidden boolean NOT NULL DEFAULT false,
+  is_official boolean NOT NULL DEFAULT false,
+  poll_question text,
+  poll_options jsonb,
+  author_ip_hash text,
+  author_key_hash text,
   moderation_note text,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 ALTER TABLE public.post_moderation
+  ADD COLUMN IF NOT EXISTS edited_topics jsonb,
   ADD COLUMN IF NOT EXISTS fake_likes_offset integer NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS fake_dislikes_offset integer NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS fake_views_offset integer NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS views_hidden boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS views_hidden boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS is_official boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS poll_question text,
+  ADD COLUMN IF NOT EXISTS poll_options jsonb,
+  ADD COLUMN IF NOT EXISTS author_ip_hash text,
+  ADD COLUMN IF NOT EXISTS author_key_hash text;
 
 CREATE INDEX IF NOT EXISTS idx_post_moderation_flags
   ON public.post_moderation (is_hidden, is_deleted, is_pinned, is_featured);
+
+CREATE INDEX IF NOT EXISTS idx_post_moderation_author_ip
+  ON public.post_moderation (author_ip_hash)
+  WHERE author_ip_hash IS NOT NULL;
 
 ALTER TABLE public.post_moderation ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.post_moderation FROM anon, authenticated;
@@ -288,6 +310,21 @@ CREATE INDEX IF NOT EXISTS idx_post_views_created_at
 ALTER TABLE public.post_views ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.post_views FROM anon, authenticated;
 
+-- 11. Anonymous Post Poll Votes (1 Vote per IP / Person per Post)
+CREATE TABLE IF NOT EXISTS public.post_poll_votes (
+  post_id text NOT NULL,
+  voter_key text NOT NULL,
+  option_index integer NOT NULL CHECK (option_index >= 0 AND option_index <= 9),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, voter_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_poll_votes_post_id
+  ON public.post_poll_votes (post_id);
+
+ALTER TABLE public.post_poll_votes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.post_poll_votes FROM anon, authenticated;
+
 -- Ensure server-side service_role can always read/write all Admin Control Center tables
 GRANT USAGE ON SCHEMA public TO service_role;
 GRANT ALL ON TABLE
@@ -301,7 +338,8 @@ GRANT ALL ON TABLE
   public.push_dispatches,
   public.push_delivery_logs,
   public.admin_activity_logs,
-  public.post_views
+  public.post_views,
+  public.post_poll_votes
 TO service_role;
 
 -- Immediately refresh PostgREST schema cache so API endpoints see new tables & columns right away

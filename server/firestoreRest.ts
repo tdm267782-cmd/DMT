@@ -424,6 +424,7 @@ export function computeAnalyticsFromCollections(params: {
   firestoreVisitors: FirestoreVisitorRecord[];
   supabaseVisitors: Array<{
     visitor_id: string;
+    ip_hash?: string | null;
     last_seen: string;
     first_seen: string;
     max_session_sec: number;
@@ -466,9 +467,11 @@ export function computeAnalyticsFromCollections(params: {
     dailyMap.set(key, { date: key, posts: 0, likes: 0, comments: 0 });
   }
 
+  let totalPostsAllTime = 0;
   for (const post of params.posts) {
     const mod = params.postModMap?.get(post.id);
     if (post.status === 'removed' || mod?.is_deleted) continue;
+    totalPostsAllTime += 1;
     const fakeLikes = Math.max(0, Number(mod?.fake_likes_offset || 0));
     const fakeViews = Math.max(0, Number(mod?.fake_views_offset || 0));
     const postViews =
@@ -506,7 +509,15 @@ export function computeAnalyticsFromCollections(params: {
     }
   }
 
-  // Merge Firestore & Supabase visitor records cleanly without double-counting
+  // Merge Firestore & Supabase visitor records by person key (ip_hash when known, else visitor_id)
+  // so the same user on phone + laptop counts as 1 unique person.
+  const visitorIpLookup = new Map<string, string>();
+  for (const sv of params.supabaseVisitors) {
+    if (sv.visitor_id && sv.ip_hash && sv.ip_hash !== 'unknown') {
+      visitorIpLookup.set(sv.visitor_id, sv.ip_hash);
+    }
+  }
+
   const mergedVisitors = new Map<
     string,
     { lastSeenMs: number; firstSeenMs: number; maxSessionSec: number }
@@ -514,31 +525,44 @@ export function computeAnalyticsFromCollections(params: {
 
   for (const fv of params.firestoreVisitors) {
     if (!fv.visitorId) continue;
+    const ipHash = visitorIpLookup.get(fv.visitorId);
+    const personKey = ipHash ? `ip:${ipHash}` : `vis:${fv.visitorId}`;
     const lastMs = fv.lastSeen ? new Date(fv.lastSeen).getTime() : 0;
     const firstMs = fv.firstSeen ? new Date(fv.firstSeen).getTime() : lastMs;
-    mergedVisitors.set(fv.visitorId, {
-      lastSeenMs: lastMs,
-      firstSeenMs: firstMs,
-      maxSessionSec: Math.min(86400, Math.max(0, fv.maxSessionSec || 0)),
-    });
+    const existing = mergedVisitors.get(personKey);
+    if (!existing) {
+      mergedVisitors.set(personKey, {
+        lastSeenMs: lastMs,
+        firstSeenMs: firstMs,
+        maxSessionSec: Math.min(86400, Math.max(0, fv.maxSessionSec || 0)),
+      });
+    } else {
+      mergedVisitors.set(personKey, {
+        lastSeenMs: Math.max(existing.lastSeenMs, lastMs),
+        firstSeenMs: Math.min(existing.firstSeenMs || firstMs, firstMs || existing.firstSeenMs),
+        maxSessionSec: Math.max(existing.maxSessionSec, Math.min(86400, Math.max(0, fv.maxSessionSec || 0))),
+      });
+    }
   }
 
   for (const sv of params.supabaseVisitors) {
     if (!sv.visitor_id) continue;
+    const personKey =
+      sv.ip_hash && sv.ip_hash !== 'unknown' ? `ip:${sv.ip_hash}` : `vis:${sv.visitor_id}`;
     const lastMs = sv.last_seen ? new Date(sv.last_seen).getTime() : 0;
     const firstMs = sv.first_seen ? new Date(sv.first_seen).getTime() : lastMs;
-    const existing = mergedVisitors.get(sv.visitor_id);
+    const existing = mergedVisitors.get(personKey);
     if (!existing) {
-      mergedVisitors.set(sv.visitor_id, {
+      mergedVisitors.set(personKey, {
         lastSeenMs: lastMs,
         firstSeenMs: firstMs,
         maxSessionSec: Math.min(86400, Math.max(0, sv.max_session_sec || 0)),
       });
     } else {
-      mergedVisitors.set(sv.visitor_id, {
+      mergedVisitors.set(personKey, {
         lastSeenMs: Math.max(existing.lastSeenMs, lastMs),
         firstSeenMs: Math.min(existing.firstSeenMs || firstMs, firstMs || existing.firstSeenMs),
-        maxSessionSec: Math.max(existing.maxSessionSec, sv.max_session_sec || 0),
+        maxSessionSec: Math.max(existing.maxSessionSec, Math.min(86400, Math.max(0, sv.max_session_sec || 0))),
       });
     }
   }
@@ -597,7 +621,7 @@ export function computeAnalyticsFromCollections(params: {
     peakActiveHourCount,
     hourlyActivity,
     dailySeries: Array.from(dailyMap.values()),
-    totalPostsAllTime: params.posts.filter((p) => p.status !== 'removed').length,
+    totalPostsAllTime,
     fetchedAt: new Date().toISOString(),
   };
 }

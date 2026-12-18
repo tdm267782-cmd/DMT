@@ -128,21 +128,21 @@ export async function probeAdminSupabaseSchema(): Promise<SupabaseSchemaProbe> {
 
   const checks: Array<{ name: string; run: () => Promise<{ error: { code?: string; message?: string } | null }> }> = [
     {
-      name: 'site_controls (schedule & views columns)',
+      name: 'site_controls (schedule, notice bar, views & watchlist columns)',
       run: async () =>
         await admin
           .from('site_controls')
-          .select('id, enable_views, maintenance_schedule_enabled, maintenance_schedule_days, maintenance_schedule_start_time, maintenance_schedule_end_time, maintenance_schedule_timezone')
+          .select('id, composer_notice_enabled, composer_notice_text, enable_views, watchlist_keywords, maintenance_schedule_enabled, maintenance_schedule_days, maintenance_schedule_start_time, maintenance_schedule_end_time, maintenance_schedule_timezone')
           .limit(1),
     },
     { name: 'visitor_sessions', run: async () => await admin.from('visitor_sessions').select('visitor_id').limit(1) },
     { name: 'visitor_bans', run: async () => await admin.from('visitor_bans').select('id').limit(1) },
     {
-      name: 'post_moderation (boost & views columns)',
+      name: 'post_moderation (boost, poll, official & ownership columns)',
       run: async () =>
         await admin
           .from('post_moderation')
-          .select('post_id, fake_likes_offset, fake_dislikes_offset, fake_views_offset, views_hidden')
+          .select('post_id, edited_topics, fake_likes_offset, fake_dislikes_offset, fake_views_offset, views_hidden, is_official, poll_question, poll_options, author_ip_hash, author_key_hash')
           .limit(1),
     },
     { name: 'comment_moderation', run: async () => await admin.from('comment_moderation').select('comment_id').limit(1) },
@@ -155,6 +155,7 @@ export async function probeAdminSupabaseSchema(): Promise<SupabaseSchemaProbe> {
     { name: 'push_delivery_logs', run: async () => await admin.from('push_delivery_logs').select('id').limit(1) },
     { name: 'admin_activity_logs', run: async () => await admin.from('admin_activity_logs').select('id').limit(1) },
     { name: 'post_views', run: async () => await admin.from('post_views').select('post_id, visitor_id').limit(1) },
+    { name: 'post_poll_votes', run: async () => await admin.from('post_poll_votes').select('post_id, voter_key').limit(1) },
   ];
 
   const missingTables: string[] = [];
@@ -219,6 +220,8 @@ export interface SiteControlsState {
   announcementBanner: string;
   announcementStartAt: string | null;
   announcementEndAt: string | null;
+  composerNoticeEnabled: boolean;
+  composerNoticeText: string;
   enableTextPosts: boolean;
   enableImagePosts: boolean;
   enableComments: boolean;
@@ -235,6 +238,7 @@ export interface SiteControlsState {
   maxImagesPerPost: number;
   postRetentionDays: number;
   guidelines: string[];
+  watchlistKeywords: string[];
   updatedAt: string | null;
 }
 
@@ -257,6 +261,9 @@ export const DEFAULT_SITE_CONTROLS: SiteControlsState = {
   announcementBanner: '',
   announcementStartAt: null,
   announcementEndAt: null,
+  composerNoticeEnabled: true,
+  composerNoticeText:
+    'Speak freely, stay respectful, and never share private details, phone numbers, or personal addresses.',
   enableTextPosts: true,
   enableImagePosts: true,
   enableComments: true,
@@ -278,6 +285,7 @@ export const DEFAULT_SITE_CONTROLS: SiteControlsState = {
     'Text-only posts stay permanently; photo posts purge after 30 days.',
     'Rate limits and spam filters protect against flooding and abuse.',
   ],
+  watchlistKeywords: [],
   updatedAt: null,
 };
 
@@ -285,6 +293,13 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
   const guidelines = Array.isArray(row.guidelines)
     ? row.guidelines.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
     : DEFAULT_SITE_CONTROLS.guidelines;
+  const watchlistKeywords = Array.isArray(row.watchlist_keywords)
+    ? row.watchlist_keywords
+        .filter((k): k is string => typeof k === 'string')
+        .map((k) => k.trim().toLowerCase().slice(0, 40))
+        .filter(Boolean)
+        .slice(0, 40)
+    : [];
 
   const announcementMsg =
     typeof row.announcement_message === 'string' ? row.announcement_message : '';
@@ -339,6 +354,12 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
       typeof row.announcement_start_at === 'string' ? row.announcement_start_at : null,
     announcementEndAt:
       typeof row.announcement_end_at === 'string' ? row.announcement_end_at : null,
+    composerNoticeEnabled:
+      row.composer_notice_enabled === undefined ? true : Boolean(row.composer_notice_enabled),
+    composerNoticeText:
+      typeof row.composer_notice_text === 'string'
+        ? row.composer_notice_text
+        : DEFAULT_SITE_CONTROLS.composerNoticeText,
     enableTextPosts: row.enable_text_posts === undefined ? true : Boolean(row.enable_text_posts),
     enableImagePosts: row.enable_image_posts === undefined ? true : Boolean(row.enable_image_posts),
     enableComments: row.enable_comments === undefined ? true : Boolean(row.enable_comments),
@@ -368,6 +389,7 @@ function mapControlsRow(row: Record<string, unknown>): SiteControlsState {
       Math.max(1, Number(row.post_retention_days) || DEFAULT_SITE_CONTROLS.postRetentionDays)
     ),
     guidelines: guidelines.length > 0 ? guidelines : DEFAULT_SITE_CONTROLS.guidelines,
+    watchlistKeywords,
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
   };
 }
@@ -520,6 +542,17 @@ export function sanitizeControlsPatch(
         .slice(0, 10)
     : current.guidelines;
 
+  const watchlistKeywords = Array.isArray(raw.watchlistKeywords)
+    ? Array.from(
+        new Set(
+          raw.watchlistKeywords
+            .filter((k): k is string => typeof k === 'string')
+            .map((k) => k.trim().toLowerCase().slice(0, 40))
+            .filter(Boolean)
+        )
+      ).slice(0, 40)
+    : current.watchlistKeywords;
+
   const announcementBanner =
     raw.announcementBanner !== undefined
       ? typeof raw.announcementBanner === 'string'
@@ -533,6 +566,18 @@ export function sanitizeControlsPatch(
       : raw.announcementBanner !== undefined
         ? announcementBanner.length > 0
         : current.announcementEnabled;
+
+  const composerNoticeText =
+    raw.composerNoticeText !== undefined
+      ? typeof raw.composerNoticeText === 'string'
+        ? raw.composerNoticeText.trim().slice(0, 500)
+        : current.composerNoticeText
+      : current.composerNoticeText;
+
+  const composerNoticeEnabled =
+    raw.composerNoticeEnabled !== undefined
+      ? Boolean(raw.composerNoticeEnabled)
+      : current.composerNoticeEnabled;
 
   const maintenanceScheduleEnabled =
     raw.maintenanceScheduleEnabled !== undefined
@@ -623,6 +668,8 @@ export function sanitizeControlsPatch(
       raw.announcementEndAt !== undefined
         ? normalizeOptionalIso(raw.announcementEndAt)
         : current.announcementEndAt,
+    composerNoticeEnabled,
+    composerNoticeText,
     enableTextPosts:
       raw.enableTextPosts !== undefined ? Boolean(raw.enableTextPosts) : current.enableTextPosts,
     enableImagePosts:
@@ -663,6 +710,7 @@ export function sanitizeControlsPatch(
         ? Math.min(30, Math.max(1, Math.round(Number(raw.postRetentionDays) || 30)))
         : current.postRetentionDays,
     guidelines,
+    watchlistKeywords,
     updatedAt: new Date().toISOString(),
   };
 
@@ -671,7 +719,12 @@ export function sanitizeControlsPatch(
 
 export async function saveSiteControls(
   controls: SiteControlsState,
-  options?: { updatingSchedule?: boolean; updatingViews?: boolean }
+  options?: {
+    updatingSchedule?: boolean;
+    updatingViews?: boolean;
+    updatingWatchlist?: boolean;
+    updatingComposerNotice?: boolean;
+  }
 ): Promise<{ ok: boolean; error?: string }> {
   const admin = getSupabaseServiceClient();
   if (!admin) {
@@ -714,7 +767,10 @@ export async function saveSiteControls(
 
   const fullPayload = {
     ...basePayload,
+    composer_notice_enabled: controls.composerNoticeEnabled,
+    composer_notice_text: controls.composerNoticeText,
     enable_views: controls.enableViews,
+    watchlist_keywords: controls.watchlistKeywords,
     maintenance_schedule_enabled: controls.maintenanceScheduleEnabled,
     maintenance_schedule_days: controls.maintenanceScheduleDays,
     maintenance_schedule_start_time: controls.maintenanceScheduleStartTime,
@@ -725,13 +781,16 @@ export async function saveSiteControls(
   const { error } = await admin.from('site_controls').upsert(fullPayload, { onConflict: 'id' });
 
   if (error) {
-    // Graceful backward compatibility if new schedule/views columns aren't migrated yet
+    // Graceful backward compatibility if new schedule/views/watchlist/notice columns aren't migrated yet
     if (
       isMissingRelationError(error) &&
       !options?.updatingSchedule &&
       !options?.updatingViews &&
+      !options?.updatingWatchlist &&
+      !options?.updatingComposerNotice &&
       !controls.maintenanceScheduleEnabled &&
-      controls.enableViews
+      controls.enableViews &&
+      controls.watchlistKeywords.length === 0
     ) {
       const { error: fallbackErr } = await admin
         .from('site_controls')
@@ -741,7 +800,7 @@ export async function saveSiteControls(
     if (isMissingRelationError(error)) {
       return {
         ok: false,
-        error: 'Run the updated supabase/admin_control_center.sql in Supabase SQL Editor to persist website controls, views visibility & maintenance schedule.',
+        error: 'Run the updated supabase/admin_control_center.sql in Supabase SQL Editor to persist website controls, Write-a-Post notice bar, watchlist keywords, views visibility & maintenance schedule.',
       };
     }
     return { ok: false, error: error.message || 'Unable to save website controls.' };
@@ -1206,6 +1265,7 @@ export interface PostModerationRow {
   is_featured: boolean;
   featured_at: string | null;
   edited_content: string | null;
+  edited_topics?: string[] | null;
   edited_at: string | null;
   is_deleted: boolean;
   deleted_at: string | null;
@@ -1213,6 +1273,11 @@ export interface PostModerationRow {
   fake_dislikes_offset?: number;
   fake_views_offset?: number;
   views_hidden?: boolean;
+  is_official?: boolean;
+  poll_question?: string | null;
+  poll_options?: string[] | null;
+  author_ip_hash?: string | null;
+  author_key_hash?: string | null;
   moderation_note: string | null;
   updated_at: string;
 }
@@ -1227,19 +1292,69 @@ export interface CommentModerationRow {
   updated_at: string;
 }
 
+const fallbackPostOverlays = new Map<string, Partial<PostModerationRow>>();
+
 export async function getPostModerationMap(): Promise<Map<string, PostModerationRow>> {
   const map = new Map<string, PostModerationRow>();
   const admin = getSupabaseServiceClient();
-  if (!admin) return map;
-  try {
-    const { data, error } = await admin.from('post_moderation').select('*').limit(1000);
-    if (error || !data) return map;
-    for (const row of data as PostModerationRow[]) {
-      map.set(row.post_id, row);
+  if (admin) {
+    try {
+      const { data, error } = await admin.from('post_moderation').select('*').limit(1500);
+      if (!error && data) {
+        for (const row of data as PostModerationRow[]) {
+          map.set(row.post_id, row);
+        }
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
+
+  for (const [postId, fb] of fallbackPostOverlays.entries()) {
+    const existing = map.get(postId);
+    if (!existing) {
+      map.set(postId, {
+        post_id: postId,
+        is_hidden: Boolean(fb.is_hidden),
+        is_pinned: Boolean(fb.is_pinned),
+        pinned_at: fb.pinned_at ?? null,
+        is_featured: Boolean(fb.is_featured),
+        featured_at: fb.featured_at ?? null,
+        edited_content: fb.edited_content ?? null,
+        edited_topics: fb.edited_topics ?? null,
+        edited_at: fb.edited_at ?? null,
+        is_deleted: Boolean(fb.is_deleted),
+        deleted_at: fb.deleted_at ?? null,
+        fake_likes_offset: fb.fake_likes_offset ?? 0,
+        fake_dislikes_offset: fb.fake_dislikes_offset ?? 0,
+        fake_views_offset: fb.fake_views_offset ?? 0,
+        views_hidden: Boolean(fb.views_hidden),
+        is_official: Boolean(fb.is_official),
+        poll_question: fb.poll_question ?? null,
+        poll_options: fb.poll_options ?? null,
+        author_ip_hash: fb.author_ip_hash ?? null,
+        author_key_hash: fb.author_key_hash ?? null,
+        moderation_note: fb.moderation_note ?? null,
+        updated_at: fb.updated_at || new Date().toISOString(),
+      });
+    } else {
+      map.set(postId, {
+        ...existing,
+        ...(fb.is_hidden !== undefined ? { is_hidden: fb.is_hidden } : {}),
+        ...(fb.is_deleted !== undefined ? { is_deleted: fb.is_deleted } : {}),
+        ...(fb.deleted_at !== undefined ? { deleted_at: fb.deleted_at } : {}),
+        ...(fb.edited_content !== undefined ? { edited_content: fb.edited_content } : {}),
+        ...(fb.edited_at !== undefined ? { edited_at: fb.edited_at } : {}),
+        ...(fb.edited_topics !== undefined ? { edited_topics: fb.edited_topics } : {}),
+        ...(fb.is_official !== undefined ? { is_official: fb.is_official } : {}),
+        ...(fb.poll_question !== undefined ? { poll_question: fb.poll_question } : {}),
+        ...(fb.poll_options !== undefined ? { poll_options: fb.poll_options } : {}),
+        ...(fb.author_ip_hash !== undefined ? { author_ip_hash: fb.author_ip_hash } : {}),
+        ...(fb.author_key_hash !== undefined ? { author_key_hash: fb.author_key_hash } : {}),
+      });
+    }
+  }
+
   return map;
 }
 
@@ -1276,12 +1391,15 @@ export type PostModerationAction =
   | 'delete'
   | 'hide_views'
   | 'reveal_views'
-  | 'set_engagement';
+  | 'set_engagement'
+  | 'mark_official'
+  | 'unmark_official';
 
 export async function upsertPostModeration(params: {
   postId: string;
   action: PostModerationAction;
   editedContent?: string;
+  editedTopics?: string[];
   imageKeys?: string[];
   moderationNote?: string;
   fakeLikesOffset?: number;
@@ -1298,18 +1416,19 @@ export async function upsertPostModeration(params: {
     .eq('post_id', params.postId)
     .maybeSingle();
 
+  const fbExisting = fallbackPostOverlays.get(params.postId);
   const nowIso = new Date().toISOString();
   const legacyPayload: Record<string, unknown> = {
     post_id: params.postId,
-    is_hidden: Boolean(existing?.is_hidden),
-    is_pinned: Boolean(existing?.is_pinned),
-    pinned_at: existing?.pinned_at ?? null,
-    is_featured: Boolean(existing?.is_featured),
-    featured_at: existing?.featured_at ?? null,
-    edited_content: existing?.edited_content ?? null,
-    edited_at: existing?.edited_at ?? null,
-    is_deleted: Boolean(existing?.is_deleted),
-    deleted_at: existing?.deleted_at ?? null,
+    is_hidden: Boolean(existing?.is_hidden ?? fbExisting?.is_hidden),
+    is_pinned: Boolean(existing?.is_pinned ?? fbExisting?.is_pinned),
+    pinned_at: existing?.pinned_at ?? fbExisting?.pinned_at ?? null,
+    is_featured: Boolean(existing?.is_featured ?? fbExisting?.is_featured),
+    featured_at: existing?.featured_at ?? fbExisting?.featured_at ?? null,
+    edited_content: existing?.edited_content ?? fbExisting?.edited_content ?? null,
+    edited_at: existing?.edited_at ?? fbExisting?.edited_at ?? null,
+    is_deleted: Boolean(existing?.is_deleted ?? fbExisting?.is_deleted),
+    deleted_at: existing?.deleted_at ?? fbExisting?.deleted_at ?? null,
     moderation_note: params.moderationNote ?? existing?.moderation_note ?? null,
     updated_at: nowIso,
   };
@@ -1318,6 +1437,10 @@ export async function upsertPostModeration(params: {
   let fakeDislikesOffset = clampFakeOffset(existing?.fake_dislikes_offset);
   let fakeViewsOffset = clampFakeOffset(existing?.fake_views_offset);
   let viewsHidden = Boolean(existing?.views_hidden);
+  let isOfficial = Boolean(existing?.is_official ?? fbExisting?.is_official);
+  let editedTopics: string[] | null = Array.isArray(existing?.edited_topics)
+    ? (existing.edited_topics as string[])
+    : fbExisting?.edited_topics ?? null;
 
   let imagesDeleted = 0;
   switch (params.action) {
@@ -1348,6 +1471,9 @@ export async function upsertPostModeration(params: {
     case 'edit':
       legacyPayload.edited_content = (params.editedContent || '').trim().slice(0, 2000);
       legacyPayload.edited_at = nowIso;
+      if (Array.isArray(params.editedTopics)) {
+        editedTopics = params.editedTopics;
+      }
       break;
     case 'delete':
       legacyPayload.is_deleted = true;
@@ -1365,6 +1491,12 @@ export async function upsertPostModeration(params: {
     case 'reveal_views':
       viewsHidden = false;
       break;
+    case 'mark_official':
+      isOfficial = true;
+      break;
+    case 'unmark_official':
+      isOfficial = false;
+      break;
     case 'set_engagement':
       if (params.fakeLikesOffset !== undefined) {
         fakeLikesOffset = clampFakeOffset(params.fakeLikesOffset);
@@ -1381,12 +1513,18 @@ export async function upsertPostModeration(params: {
       break;
   }
 
-  const fullPayload: Record<string, unknown> = {
+  const boostPayload: Record<string, unknown> = {
     ...legacyPayload,
     fake_likes_offset: fakeLikesOffset,
     fake_dislikes_offset: fakeDislikesOffset,
     fake_views_offset: fakeViewsOffset,
     views_hidden: viewsHidden,
+  };
+
+  const fullPayload: Record<string, unknown> = {
+    ...boostPayload,
+    edited_topics: editedTopics,
+    is_official: isOfficial,
   };
 
   const { data, error } = await admin
@@ -1400,15 +1538,37 @@ export async function upsertPostModeration(params: {
       params.action === 'hide_views' ||
       params.action === 'reveal_views' ||
       params.action === 'set_engagement';
+    const isNewColAction =
+      params.action === 'mark_official' ||
+      params.action === 'unmark_official';
 
-    if (isMissingRelationError(error) && !isBoostOrViewsAction) {
-      const { data: fbData, error: fbErr } = await admin
-        .from('post_moderation')
-        .upsert(legacyPayload, { onConflict: 'post_id' })
-        .select('*')
-        .single();
-      if (!fbErr) {
-        return { ok: true, row: fbData as PostModerationRow, imagesDeleted };
+    if (isMissingRelationError(error)) {
+      if (isNewColAction) {
+        fallbackPostOverlays.set(params.postId, {
+          ...fbExisting,
+          is_official: isOfficial,
+        });
+      }
+      if (!isBoostOrViewsAction && !isNewColAction) {
+        const { data: fbBoost, error: fbBoostErr } = await admin
+          .from('post_moderation')
+          .upsert(boostPayload, { onConflict: 'post_id' })
+          .select('*')
+          .single();
+        if (!fbBoostErr) {
+          if (editedTopics) {
+            fallbackPostOverlays.set(params.postId, { ...fbExisting, edited_topics: editedTopics });
+          }
+          return { ok: true, row: fbBoost as PostModerationRow, imagesDeleted };
+        }
+        const { data: fbLegacy, error: fbLegacyErr } = await admin
+          .from('post_moderation')
+          .upsert(legacyPayload, { onConflict: 'post_id' })
+          .select('*')
+          .single();
+        if (!fbLegacyErr) {
+          return { ok: true, row: fbLegacy as PostModerationRow, imagesDeleted };
+        }
       }
     }
 
@@ -1420,6 +1580,7 @@ export async function upsertPostModeration(params: {
     };
   }
 
+  fallbackPostOverlays.delete(params.postId);
   return { ok: true, row: data as PostModerationRow, imagesDeleted };
 }
 
@@ -1904,4 +2065,471 @@ export async function getPostViewCountsMap(
     return { counts, schemaMissing: true };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cross-Device IP Ownership, Overlays, Polls & Visitor IP Deduplication
+// ---------------------------------------------------------------------------
+export interface PostPollSummary {
+  question: string;
+  options: string[];
+  counts: number[];
+  totalVotes: number;
+  userVoteIndex: number | null;
+}
+
+const fallbackPollVotes = new Map<string, Map<string, number>>();
+
+export async function registerPostOwnershipAndExtras(params: {
+  postId: string;
+  authorIpHash?: string | null;
+  authorKeyHash?: string | null;
+  pollQuestion?: string | null;
+  pollOptions?: string[] | null;
+}): Promise<{ ok: boolean }> {
+  const cleanId = params.postId.trim();
+  if (!cleanId) return { ok: false };
+
+  const cleanIpHash =
+    params.authorIpHash && params.authorIpHash !== 'unknown'
+      ? params.authorIpHash.trim().slice(0, 64)
+      : null;
+  const cleanKeyHash = params.authorKeyHash ? params.authorKeyHash.trim().slice(0, 128) : null;
+  const cleanPollQuestion =
+    params.pollQuestion && params.pollQuestion.trim().length > 0
+      ? params.pollQuestion.trim().slice(0, 160)
+      : null;
+  const cleanPollOptions =
+    Array.isArray(params.pollOptions) && params.pollOptions.length >= 2
+      ? params.pollOptions
+          .map((o) => String(o || '').trim().slice(0, 80))
+          .filter((o) => o.length > 0)
+          .slice(0, 4)
+      : null;
+  const validPoll = cleanPollQuestion && cleanPollOptions && cleanPollOptions.length >= 2;
+
+  const fbExisting = fallbackPostOverlays.get(cleanId) || {};
+  fallbackPostOverlays.set(cleanId, {
+    ...fbExisting,
+    ...(cleanIpHash ? { author_ip_hash: cleanIpHash } : {}),
+    ...(cleanKeyHash ? { author_key_hash: cleanKeyHash } : {}),
+    poll_question: validPoll ? cleanPollQuestion : fbExisting.poll_question ?? null,
+    poll_options: validPoll ? cleanPollOptions : fbExisting.poll_options ?? null,
+    updated_at: new Date().toISOString(),
+  });
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: true };
+
+  try {
+    const { data: existing } = await admin
+      .from('post_moderation')
+      .select('post_id')
+      .eq('post_id', cleanId)
+      .maybeSingle();
+
+    const payload: Record<string, unknown> = {
+      post_id: cleanId,
+      updated_at: new Date().toISOString(),
+    };
+    if (cleanIpHash) payload.author_ip_hash = cleanIpHash;
+    if (cleanKeyHash) payload.author_key_hash = cleanKeyHash;
+    if (validPoll) {
+      payload.poll_question = cleanPollQuestion;
+      payload.poll_options = cleanPollOptions;
+    }
+
+    if (existing) {
+      const { error } = await admin
+        .from('post_moderation')
+        .update(payload)
+        .eq('post_id', cleanId);
+      if (!error) fallbackPostOverlays.delete(cleanId);
+    } else {
+      const { error } = await admin.from('post_moderation').insert(payload);
+      if (!error) fallbackPostOverlays.delete(cleanId);
+    }
+  } catch {
+    // fallbackPostOverlays already holds values
+  }
+
+  return { ok: true };
+}
+
+export async function saveAuthorEditOverlay(params: {
+  postId: string;
+  editedContent: string;
+  editedTopics?: string[];
+}): Promise<{ ok: boolean; editedAt: string; error?: string }> {
+  const cleanId = params.postId.trim();
+  const nowIso = new Date().toISOString();
+  const cleanContent = params.editedContent.trim().slice(0, 2000);
+  const cleanTopics = Array.isArray(params.editedTopics) ? params.editedTopics.slice(0, 5) : undefined;
+  const fbExisting = fallbackPostOverlays.get(cleanId) || {};
+
+  fallbackPostOverlays.set(cleanId, {
+    ...fbExisting,
+    edited_content: cleanContent,
+    edited_at: nowIso,
+    ...(cleanTopics ? { edited_topics: cleanTopics } : {}),
+    updated_at: nowIso,
+  });
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: true, editedAt: nowIso };
+
+  try {
+    const { data: existing } = await admin
+      .from('post_moderation')
+      .select('post_id, is_hidden, is_pinned, pinned_at, is_featured, featured_at, is_deleted, deleted_at')
+      .eq('post_id', cleanId)
+      .maybeSingle();
+
+    const basePayload: Record<string, unknown> = {
+      post_id: cleanId,
+      is_hidden: Boolean(existing?.is_hidden),
+      is_pinned: Boolean(existing?.is_pinned),
+      pinned_at: existing?.pinned_at ?? null,
+      is_featured: Boolean(existing?.is_featured),
+      featured_at: existing?.featured_at ?? null,
+      edited_content: cleanContent,
+      edited_at: nowIso,
+      is_deleted: Boolean(existing?.is_deleted),
+      deleted_at: existing?.deleted_at ?? null,
+      updated_at: nowIso,
+    };
+
+    const fullPayload: Record<string, unknown> = {
+      ...basePayload,
+      ...(cleanTopics ? { edited_topics: cleanTopics } : {}),
+    };
+
+    const { error } = await admin
+      .from('post_moderation')
+      .upsert(fullPayload, { onConflict: 'post_id' });
+
+    if (error) {
+      if (isMissingRelationError(error)) {
+        await admin.from('post_moderation').upsert(basePayload, { onConflict: 'post_id' });
+        return { ok: true, editedAt: nowIso };
+      }
+      return { ok: false, editedAt: nowIso, error: error.message };
+    }
+
+    fallbackPostOverlays.delete(cleanId);
+    return { ok: true, editedAt: nowIso };
+  } catch (err) {
+    return {
+      ok: true,
+      editedAt: nowIso,
+      error: err instanceof Error ? err.message : undefined,
+    };
+  }
+}
+
+export async function saveAuthorDeleteOverlay(params: {
+  postId: string;
+  imageKeys?: string[];
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanId = params.postId.trim();
+  const nowIso = new Date().toISOString();
+  const fbExisting = fallbackPostOverlays.get(cleanId) || {};
+
+  fallbackPostOverlays.set(cleanId, {
+    ...fbExisting,
+    is_deleted: true,
+    is_hidden: true,
+    deleted_at: nowIso,
+    updated_at: nowIso,
+  });
+  fallbackPollVotes.delete(cleanId);
+
+  if (params.imageKeys && params.imageKeys.length > 0) {
+    try {
+      await deleteSupabaseImages(params.imageKeys);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const admin = getSupabaseServiceClient();
+  if (!admin) return { ok: true };
+
+  try {
+    await admin.from('post_views').delete().eq('post_id', cleanId);
+    await admin.from('post_poll_votes').delete().eq('post_id', cleanId);
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    const { error } = await admin.from('post_moderation').upsert(
+      {
+        post_id: cleanId,
+        is_deleted: true,
+        is_hidden: true,
+        deleted_at: nowIso,
+        updated_at: nowIso,
+      },
+      { onConflict: 'post_id' }
+    );
+    if (!error) {
+      fallbackPostOverlays.delete(cleanId);
+    }
+  } catch {
+    // fallback holds deletion
+  }
+
+  return { ok: true };
+}
+
+export async function getPostPollsSummary(params: {
+  postModMap: Map<string, PostModerationRow>;
+  callerVoterKey?: string | null;
+}): Promise<Record<string, PostPollSummary>> {
+  const summary: Record<string, PostPollSummary> = {};
+  const pollPostIds: string[] = [];
+
+  for (const [postId, row] of params.postModMap.entries()) {
+    if (row.is_deleted || row.is_hidden) continue;
+    if (
+      row.poll_question &&
+      Array.isArray(row.poll_options) &&
+      row.poll_options.length >= 2
+    ) {
+      pollPostIds.push(postId);
+      summary[postId] = {
+        question: row.poll_question,
+        options: row.poll_options,
+        counts: new Array<number>(row.poll_options.length).fill(0),
+        totalVotes: 0,
+        userVoteIndex: null,
+      };
+    }
+  }
+
+  if (pollPostIds.length === 0) return summary;
+
+  const admin = getSupabaseServiceClient();
+  let dbLoaded = false;
+  if (admin) {
+    try {
+      const { data, error } = await admin
+        .from('post_poll_votes')
+        .select('post_id, voter_key, option_index')
+        .in('post_id', pollPostIds.slice(0, 400))
+        .limit(10000);
+
+      if (!error && Array.isArray(data)) {
+        dbLoaded = true;
+        for (const vote of data as Array<{
+          post_id: string;
+          voter_key: string;
+          option_index: number;
+        }>) {
+          const poll = summary[vote.post_id];
+          if (!poll) continue;
+          const idx = Number(vote.option_index);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= poll.counts.length) continue;
+          poll.counts[idx] += 1;
+          poll.totalVotes += 1;
+          if (params.callerVoterKey && vote.voter_key === params.callerVoterKey) {
+            poll.userVoteIndex = idx;
+          }
+        }
+      }
+    } catch {
+      // fall through to memory fallback
+    }
+  }
+
+  if (!dbLoaded) {
+    for (const postId of pollPostIds) {
+      const voteMap = fallbackPollVotes.get(postId);
+      const poll = summary[postId];
+      if (!voteMap || !poll) continue;
+      for (const [vKey, idx] of voteMap.entries()) {
+        if (idx < 0 || idx >= poll.counts.length) continue;
+        poll.counts[idx] += 1;
+        poll.totalVotes += 1;
+        if (params.callerVoterKey && vKey === params.callerVoterKey) {
+          poll.userVoteIndex = idx;
+        }
+      }
+    }
+  }
+
+  return summary;
+}
+
+export async function castPostPollVote(params: {
+  postId: string;
+  voterKey: string;
+  optionIndex: number;
+  postModMap: Map<string, PostModerationRow>;
+}): Promise<{ ok: boolean; poll?: PostPollSummary; error?: string }> {
+  const cleanId = params.postId.trim();
+  const cleanVoter = params.voterKey.trim().slice(0, 140);
+  const mod = params.postModMap.get(cleanId);
+  if (!mod || mod.is_deleted || mod.is_hidden) {
+    return { ok: false, error: 'Post not found.' };
+  }
+  if (!mod.poll_question || !Array.isArray(mod.poll_options) || mod.poll_options.length < 2) {
+    return { ok: false, error: 'This post does not have a poll.' };
+  }
+  if (
+    !Number.isInteger(params.optionIndex) ||
+    params.optionIndex < 0 ||
+    params.optionIndex >= mod.poll_options.length
+  ) {
+    return { ok: false, error: 'Invalid poll option selected.' };
+  }
+
+  let mapForPost = fallbackPollVotes.get(cleanId);
+  if (!mapForPost) {
+    mapForPost = new Map<string, number>();
+    fallbackPollVotes.set(cleanId, mapForPost);
+  }
+  mapForPost.set(cleanVoter, params.optionIndex);
+
+  const admin = getSupabaseServiceClient();
+  if (admin) {
+    try {
+      await admin.from('post_poll_votes').upsert(
+        {
+          post_id: cleanId,
+          voter_key: cleanVoter,
+          option_index: params.optionIndex,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'post_id,voter_key' }
+      );
+    } catch {
+      // memory fallback remains populated
+    }
+  }
+
+  const singleMap = new Map<string, PostModerationRow>([[cleanId, mod]]);
+  const all = await getPostPollsSummary({
+    postModMap: singleMap,
+    callerVoterKey: cleanVoter,
+  });
+  return { ok: true, poll: all[cleanId] };
+}
+
+export function resolveEditablePostIdsForIp(params: {
+  ipHash: string;
+  posts: Array<{ id: string; authorKeyHash?: string; status?: string }>;
+  postModMap: Map<string, PostModerationRow>;
+  visitorSessions: Array<{
+    visitor_id: string;
+    author_key_hash?: string | null;
+    ip_hash: string | null;
+  }>;
+}): string[] {
+  if (!params.ipHash || params.ipHash === 'unknown') return [];
+
+  const matchingAuthorKeyHashes = new Set<string>();
+  for (const vs of params.visitorSessions) {
+    if (vs.ip_hash && vs.ip_hash === params.ipHash) {
+      const akh = (vs.author_key_hash || '').trim().toLowerCase();
+      if (akh) matchingAuthorKeyHashes.add(akh);
+      if (vs.visitor_id) matchingAuthorKeyHashes.add(vs.visitor_id.trim().toLowerCase());
+    }
+  }
+
+  const editable: string[] = [];
+  for (const post of params.posts) {
+    if (post.status === 'removed') continue;
+    const mod = params.postModMap.get(post.id);
+    if (mod?.is_deleted) continue;
+
+    if (mod?.author_ip_hash && mod.author_ip_hash === params.ipHash) {
+      editable.push(post.id);
+      continue;
+    }
+
+    const postKeyHash = (post.authorKeyHash || '').trim().toLowerCase();
+    if (postKeyHash && matchingAuthorKeyHashes.has(postKeyHash)) {
+      editable.push(post.id);
+    }
+  }
+
+  return editable;
+}
+
+export function deduplicateVisitorsByPerson(params: {
+  firestoreVisitors: Array<{
+    visitorId: string;
+    firstSeen: string | null;
+    lastSeen: string | null;
+    maxSessionSec: number;
+  }>;
+  supabaseVisitors: Array<{
+    visitor_id: string;
+    ip_hash?: string | null;
+    last_seen: string;
+    first_seen: string;
+    max_session_sec: number;
+  }>;
+  activeCutoffMs: number;
+}): {
+  uniqueTotalCount: number;
+  uniqueActiveCount: number;
+  personKeyByVisitorId: Map<string, string>;
+  sessionsCountByPersonKey: Map<string, number>;
+} {
+  const personKeyByVisitorId = new Map<string, string>();
+  const rawSessions = new Map<
+    string,
+    { visitorId: string; ipHash: string | null; lastSeenMs: number }
+  >();
+
+  for (const sv of params.supabaseVisitors) {
+    if (!sv.visitor_id) continue;
+    const ipHash = sv.ip_hash && sv.ip_hash !== 'unknown' ? sv.ip_hash : null;
+    const lastMs = sv.last_seen ? new Date(sv.last_seen).getTime() : 0;
+    rawSessions.set(sv.visitor_id, {
+      visitorId: sv.visitor_id,
+      ipHash,
+      lastSeenMs: Number.isFinite(lastMs) ? lastMs : 0,
+    });
+  }
+
+  for (const fv of params.firestoreVisitors) {
+    if (!fv.visitorId) continue;
+    const lastMs = fv.lastSeen ? new Date(fv.lastSeen).getTime() : 0;
+    const existing = rawSessions.get(fv.visitorId);
+    if (!existing) {
+      rawSessions.set(fv.visitorId, {
+        visitorId: fv.visitorId,
+        ipHash: null,
+        lastSeenMs: Number.isFinite(lastMs) ? lastMs : 0,
+      });
+    } else if (Number.isFinite(lastMs) && lastMs > existing.lastSeenMs) {
+      existing.lastSeenMs = lastMs;
+    }
+  }
+
+  const sessionsCountByPersonKey = new Map<string, number>();
+  const activePeople = new Set<string>();
+  const allPeople = new Set<string>();
+
+  for (const s of rawSessions.values()) {
+    const personKey = s.ipHash ? `ip:${s.ipHash}` : `vis:${s.visitorId}`;
+    personKeyByVisitorId.set(s.visitorId, personKey);
+    allPeople.add(personKey);
+    sessionsCountByPersonKey.set(personKey, (sessionsCountByPersonKey.get(personKey) || 0) + 1);
+    if (s.lastSeenMs >= params.activeCutoffMs) {
+      activePeople.add(personKey);
+    }
+  }
+
+  return {
+    uniqueTotalCount: allPeople.size,
+    uniqueActiveCount: activePeople.size,
+    personKeyByVisitorId,
+    sessionsCountByPersonKey,
+  };
+}
+
 

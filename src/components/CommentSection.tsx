@@ -23,6 +23,20 @@ interface CommentSectionProps {
   onReportComment: (comment: { id: string; content: string; authorAlias: string }) => void;
 }
 
+function renderMentionAwareText(text: string) {
+  const match = text.match(/^(@[^\n]{1,42}?)(\s+|$)([\s\S]*)$/);
+  if (!match) {
+    return <RichTextWithLinks text={text} />;
+  }
+  return (
+    <>
+      <span className="font-semibold text-[#B91C1C] dark:text-[#EF4444]">{match[1]}</span>
+      {match[2]}
+      {match[3] ? <RichTextWithLinks text={match[3]} /> : null}
+    </>
+  );
+}
+
 export function CommentSection({
   postId,
   postExpiresAt,
@@ -77,6 +91,17 @@ export function CommentSection({
     }
     return { topLevel: top, repliesByParent: map };
   }, [comments, moderationOverlays]);
+
+  function openMentionReply(parentCommentId: string, targetAlias: string) {
+    const mention = `@${targetAlias.trim() || 'Anonymous'} `;
+    if (replyingTo === parentCommentId && replyText.startsWith(mention)) {
+      setReplyingTo(null);
+      setReplyText('');
+      return;
+    }
+    setReplyingTo(parentCommentId);
+    setReplyText(mention);
+  }
 
   async function handleSubmit(e: React.FormEvent, parentCommentId: string) {
     e.preventDefault();
@@ -233,10 +258,7 @@ export function CommentSection({
                         {canReply && (
                           <button
                             type="button"
-                            onClick={() => {
-                              setReplyingTo(replyingTo === comment.id ? null : comment.id);
-                              setReplyText('');
-                            }}
+                            onClick={() => openMentionReply(comment.id, comment.authorAlias)}
                             className="text-xs font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] px-2 py-1 rounded-md transition-colors whitespace-nowrap"
                           >
                             Reply
@@ -268,7 +290,9 @@ export function CommentSection({
                         : 'text-zinc-800 dark:text-zinc-200'
                     }`}
                   >
-                    {comment.isRemoved ? comment.content : <RichTextWithLinks text={comment.content} />}
+                    {comment.isRemoved
+                      ? comment.content
+                      : renderMentionAwareText(comment.content)}
                   </p>
                 </div>
 
@@ -314,21 +338,34 @@ export function CommentSection({
                               {formatRelativeTime(reply.createdAt)}
                             </span>
                           </div>
-                          {!reply.isRemoved && settings.enableReporting && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onReportComment({
-                                  id: reply.id,
-                                  content: reply.content,
-                                  authorAlias: reply.authorAlias,
-                                })
-                              }
-                              aria-label="Report reply"
-                              className="p-1 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
-                            >
-                              <Flag className="w-3 h-3" />
-                            </button>
+                          {!reply.isRemoved && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {canReply && (
+                                <button
+                                  type="button"
+                                  onClick={() => openMentionReply(comment.id, reply.authorAlias)}
+                                  className="text-[11px] font-medium text-zinc-500 dark:text-[#A1A1AA] hover:text-[#B91C1C] dark:hover:text-[#EF4444] px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
+                                >
+                                  Reply
+                                </button>
+                              )}
+                              {settings.enableReporting && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onReportComment({
+                                      id: reply.id,
+                                      content: reply.content,
+                                      authorAlias: reply.authorAlias,
+                                    })
+                                  }
+                                  aria-label="Report reply"
+                                  className="p-1 text-zinc-400 hover:text-[#EF4444] rounded-md transition-colors"
+                                >
+                                  <Flag className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                         <p
@@ -338,7 +375,9 @@ export function CommentSection({
                               : 'text-zinc-800 dark:text-zinc-200'
                           }`}
                         >
-                          {reply.isRemoved ? reply.content : <RichTextWithLinks text={reply.content} />}
+                          {reply.isRemoved
+                            ? reply.content
+                            : renderMentionAwareText(reply.content)}
                         </p>
                       </div>
                     ))}

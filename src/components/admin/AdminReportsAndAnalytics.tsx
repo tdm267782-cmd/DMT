@@ -308,18 +308,18 @@ export function AdminAnalyticsPanel({
           <div className="text-2xl font-bold font-mono-tabular text-slate-100">
             {a.activeUsersCount}
           </div>
-          <div className="text-[11px] text-slate-400">Active within last 3 min</div>
+          <div className="text-[11px] text-slate-400">Unique people active (last 3 min)</div>
         </div>
 
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-4 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Total Unique Visitors</span>
+            <span>Total Unique Users</span>
             <Users className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-2xl font-bold font-mono-tabular text-slate-100">
             {a.totalUsersCount}
           </div>
-          <div className="text-[11px] text-slate-400">Recorded visitor IDs</div>
+          <div className="text-[11px] text-slate-400">Deduplicated by IP across devices</div>
         </div>
 
         <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-4 space-y-1.5">

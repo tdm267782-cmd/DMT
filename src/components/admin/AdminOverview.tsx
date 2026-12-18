@@ -77,7 +77,7 @@ export function AdminOverview({
     { label: 'Reports', value: stats.totalReports, sub: `${stats.pendingReports} pending triage`, icon: Flag, accent: stats.pendingReports > 0 ? 'text-rose-400' : 'text-slate-300', target: 'reports' as const },
     { label: 'Push Subscribers', value: stats.activeSubscribers, sub: `${stats.totalSubscribers} total saved`, icon: Bell, accent: 'text-purple-400', target: 'notifications' as const },
     { label: 'Active Bans', value: stats.activeBans, sub: 'Enforced server-side', icon: Ban, accent: stats.activeBans > 0 ? 'text-rose-400' : 'text-slate-300', target: 'bans' as const },
-    { label: 'Tracked Visitors', value: stats.totalTrackedVisitors, sub: `${stats.activeVisitorsNow} active now`, icon: Users, accent: 'text-blue-400', target: 'visitors' as const },
+    { label: 'Unique Visitors', value: stats.totalTrackedVisitors, sub: `${stats.activeVisitorsNow} active now · by IP`, icon: Users, accent: 'text-blue-400', target: 'visitors' as const },
   ];
 
   const hasConnectionIssue =

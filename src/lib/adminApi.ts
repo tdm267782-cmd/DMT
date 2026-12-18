@@ -83,6 +83,7 @@ export interface AdminOverviewData {
     enableViews?: boolean;
     enableNotifications: boolean;
     announcementActive: boolean;
+    watchlistKeywords?: string[];
   };
   recentPosts: AdminPostRecord[];
   popularPosts: AdminPostRecord[];
@@ -143,6 +144,9 @@ export interface AdminPostRecord {
   fakeDislikesOffset?: number;
   fakeViewsOffset?: number;
   viewsHidden?: boolean;
+  isOfficial?: boolean;
+  pollQuestion?: string | null;
+  pollOptions?: string[] | null;
   engagementScore: number;
   status: 'active' | 'removed';
   createdAt: string;
@@ -180,6 +184,8 @@ export interface AdminCommentRecord {
 
 export interface AdminVisitorRecord {
   visitorId: string;
+  personKey?: string;
+  linkedDeviceCount?: number;
   authorKeyHash?: string | null;
   ipHint: string;
   ipHash: string | null;
@@ -347,8 +353,11 @@ export async function fetchAdminOverview(): Promise<AdminOverviewData> {
   return adminFetch<AdminOverviewData>('/api/admin/overview');
 }
 
-export async function fetchAdminPosts(): Promise<{ posts: AdminPostRecord[] }> {
-  return adminFetch<{ posts: AdminPostRecord[] }>('/api/admin/posts');
+export async function fetchAdminPosts(): Promise<{
+  posts: AdminPostRecord[];
+  watchlistKeywords?: string[];
+}> {
+  return adminFetch<{ posts: AdminPostRecord[]; watchlistKeywords?: string[] }>('/api/admin/posts');
 }
 
 export async function fetchAdminPostComments(
@@ -373,7 +382,9 @@ export async function moderateAdminPosts(params: {
     | 'delete'
     | 'hide_views'
     | 'reveal_views'
-    | 'set_engagement';
+    | 'set_engagement'
+    | 'mark_official'
+    | 'unmark_official';
   editedContent?: string;
   moderationNote?: string;
   fakeLikesOffset?: number;
@@ -406,6 +417,8 @@ export async function moderateAdminComment(params: {
 
 export async function fetchAdminVisitors(): Promise<{
   visitors: AdminVisitorRecord[];
+  uniquePeopleCount?: number;
+  activePeopleCount?: number;
   schemaMissing: boolean;
   dbConfigured?: boolean;
   dbError?: string;

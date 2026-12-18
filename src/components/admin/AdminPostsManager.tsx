@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
+  BarChart3,
   Check,
   CheckSquare,
   Copy,
@@ -9,11 +11,13 @@ import {
   Filter,
   Heart,
   Loader2,
+  Megaphone,
   MessageSquare,
   Pencil,
   Pin,
   PinOff,
   Search,
+  ShieldCheck,
   Sparkles,
   Square,
   ThumbsDown,
@@ -29,6 +33,7 @@ import {
   type AdminCommentRecord,
   type AdminPostRecord,
 } from '../../lib/adminApi';
+import { createPost } from '../../lib/api';
 import {
   AdminEmptyState,
   AdminSkeletonBlock,
@@ -37,11 +42,39 @@ import {
 } from './AdminShared';
 import { AdminQuickBanModal, type QuickBanDraft } from './AdminVisitorsAndBans';
 
-type PostFilter = 'all' | 'text' | 'image' | 'hidden' | 'pinned' | 'featured' | 'expired';
+type PostFilter =
+  | 'all'
+  | 'flagged'
+  | 'official'
+  | 'text'
+  | 'image'
+  | 'hidden'
+  | 'pinned'
+  | 'featured'
+  | 'expired';
 type PostSort = 'newest' | 'oldest' | 'popular' | 'views';
+
+const DEFAULT_BUILT_IN_WATCHLIST = [
+  'dox',
+  'doxx',
+  'leak',
+  'nudes',
+  'address',
+  'phone number',
+  'suicide',
+  'kill yourself',
+  'scam',
+  'blackmail',
+];
+
+function extractHashtagsFromNotice(text: string): string[] {
+  const matches = text.match(/#[a-zA-Z0-9_]{2,32}/g) || [];
+  return Array.from(new Set(matches.map((m) => m.slice(1).toLowerCase()))).slice(0, 5);
+}
 
 export function AdminPostsManager({
   posts,
+  watchlistKeywords = [],
   loading,
   initialSearch,
   onClearInitialSearch,
@@ -51,6 +84,7 @@ export function AdminPostsManager({
   onConfirm,
 }: {
   posts: AdminPostRecord[];
+  watchlistKeywords?: string[];
   loading: boolean;
   initialSearch?: string;
   onClearInitialSearch?: () => void;
@@ -79,6 +113,12 @@ export function AdminPostsManager({
   const [viewsHiddenInput, setViewsHiddenInput] = useState(false);
   const [savingBoost, setSavingBoost] = useState(false);
 
+  const [noticeModalOpen, setNoticeModalOpen] = useState(false);
+  const [noticeAlias, setNoticeAlias] = useState('Dark Monastalks Admin');
+  const [noticeContent, setNoticeContent] = useState('');
+  const [noticePin, setNoticePin] = useState(true);
+  const [publishingNotice, setPublishingNotice] = useState(false);
+
   useEffect(() => {
     if (typeof initialSearch === 'string' && initialSearch.trim()) {
       setSearch(initialSearch);
@@ -86,9 +126,47 @@ export function AdminPostsManager({
     }
   }, [initialSearch]);
 
+  const effectiveWatchlist = useMemo(() => {
+    return Array.from(
+      new Set(
+        [...DEFAULT_BUILT_IN_WATCHLIST, ...watchlistKeywords]
+          .map((w) => w.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+  }, [watchlistKeywords]);
+
+  const flagReasonsByPostId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const p of posts) {
+      if (p.isDeleted) continue;
+      const reasons: string[] = [];
+      if (p.reportCount > 0) {
+        reasons.push(`${p.reportCount} report${p.reportCount === 1 ? '' : 's'}`);
+      }
+      const realDislikes = p.realDislikesCount ?? p.dislikesCount ?? 0;
+      if (realDislikes >= 3) {
+        reasons.push(`${realDislikes} real dislikes`);
+      }
+      const haystack = `${p.authorAlias} ${p.content} ${p.topics.join(' ')}`.toLowerCase();
+      const matched = effectiveWatchlist.filter((kw) => haystack.includes(kw));
+      if (matched.length > 0 && !p.isOfficial) {
+        reasons.push(`Watchlist: ${matched.slice(0, 2).join(', ')}`);
+      }
+      if (reasons.length > 0) {
+        map.set(p.id, reasons);
+      }
+    }
+    return map;
+  }, [posts, effectiveWatchlist]);
+
+  const flaggedCount = flagReasonsByPostId.size;
+
   const filteredPosts = useMemo(() => {
     const q = search.trim().toLowerCase();
     const rows = posts.filter((p) => {
+      if (filter === 'flagged' && !flagReasonsByPostId.has(p.id)) return false;
+      if (filter === 'official' && !p.isOfficial) return false;
       if (filter === 'text' && p.postType !== 'text') return false;
       if (filter === 'image' && p.images.length === 0) return false;
       if (filter === 'hidden' && !p.isHidden) return false;
@@ -107,13 +185,18 @@ export function AdminPostsManager({
     });
 
     rows.sort((a, b) => {
+      if (filter === 'flagged') {
+        const scoreA = a.reportCount * 10 + (a.realDislikesCount ?? 0);
+        const scoreB = b.reportCount * 10 + (b.realDislikesCount ?? 0);
+        if (scoreB !== scoreA) return scoreB - scoreA;
+      }
       if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       if (sort === 'popular') return b.engagementScore - a.engagementScore;
       if (sort === 'views') return (b.viewsCount ?? 0) - (a.viewsCount ?? 0);
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
     return rows;
-  }, [posts, search, filter, sort]);
+  }, [posts, search, filter, sort, flagReasonsByPostId]);
 
   function handleSearchChange(next: string) {
     setSearch(next);
@@ -210,6 +293,39 @@ export function AdminPostsManager({
     }
   }
 
+  async function handlePublishOfficialNotice(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanText = noticeContent.trim();
+    if (!cleanText || publishingNotice) {
+      onToast('error', 'Enter a message for the official notice.');
+      return;
+    }
+    setPublishingNotice(true);
+    try {
+      const topics = extractHashtagsFromNotice(cleanText);
+      const created = await createPost({
+        authorAlias: noticeAlias.trim() || 'Dark Monastalks Admin',
+        content: cleanText,
+        images: [],
+        imageKeys: [],
+        topics: topics.length > 0 ? topics : ['announcement'],
+        retentionDays: 30,
+      });
+      await moderateAdminPosts({ postId: created.id, action: 'mark_official' });
+      if (noticePin) {
+        await moderateAdminPosts({ postId: created.id, action: 'pin' });
+      }
+      onToast('success', 'Official Notice published to the public feed.');
+      setNoticeContent('');
+      setNoticeModalOpen(false);
+      await onReload();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to publish official notice.');
+    } finally {
+      setPublishingNotice(false);
+    }
+  }
+
   async function runSingleAction(
     post: AdminPostRecord,
     action:
@@ -222,7 +338,9 @@ export function AdminPostsManager({
       | 'edit'
       | 'delete'
       | 'hide_views'
-      | 'reveal_views',
+      | 'reveal_views'
+      | 'mark_official'
+      | 'unmark_official',
     editedContent?: string
   ) {
     setBusyAction(`${post.id}:${action}`);
@@ -240,7 +358,11 @@ export function AdminPostsManager({
             ? 'Views hidden from public visitors on this post.'
             : action === 'reveal_views'
               ? 'Views revealed to public visitors on this post.'
-              : `Post updated (${action}).`
+              : action === 'mark_official'
+                ? 'Official Notice badge added to post.'
+                : action === 'unmark_official'
+                  ? 'Official Notice badge removed.'
+                  : `Post updated (${action}).`
       );
       if (action === 'edit') setEditingPostId(null);
       if (action === 'delete' && inspectedPost?.id === post.id) setInspectedPost(null);
@@ -262,6 +384,8 @@ export function AdminPostsManager({
       | 'unfeature'
       | 'hide_views'
       | 'reveal_views'
+      | 'mark_official'
+      | 'unmark_official'
       | 'delete'
   ) {
     const ids = Array.from(selectedIds);
@@ -365,6 +489,8 @@ export function AdminPostsManager({
             className="h-9 w-full sm:w-auto rounded-lg bg-[#090D16] border border-white/10 px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
           >
             <option value="all">All Posts ({posts.length})</option>
+            <option value="flagged">Flagged Queue ({flaggedCount})</option>
+            <option value="official">Official Notices</option>
             <option value="text">Text Only</option>
             <option value="image">Image Posts</option>
             <option value="hidden">Hidden</option>
@@ -384,6 +510,35 @@ export function AdminPostsManager({
             <option value="popular">Sort: Most Popular</option>
             <option value="views">Sort: Most Viewed</option>
           </select>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setFilter((prev) => (prev === 'flagged' ? 'all' : 'flagged'))}
+            className={`h-9 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors ${
+              filter === 'flagged'
+                ? 'bg-rose-600 border-rose-500 text-white'
+                : flaggedCount > 0
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-200 hover:bg-rose-500/25'
+                  : 'bg-[#090D16] border-white/10 text-slate-300 hover:text-white'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Flagged Queue</span>
+            <span className="font-mono-tabular px-1.5 py-0.5 rounded bg-black/25 text-[10px]">
+              {flaggedCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setNoticeModalOpen(true)}
+            className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <Megaphone className="w-3.5 h-3.5" />
+            <span>Publish Official Notice</span>
+          </button>
         </div>
       </div>
 
@@ -417,6 +572,7 @@ export function AdminPostsManager({
                 { id: 'pin', label: 'Pin' },
                 { id: 'unpin', label: 'Unpin' },
                 { id: 'feature', label: 'Feature' },
+                { id: 'mark_official', label: 'Official' },
                 { id: 'hide_views', label: 'Hide Views' },
                 { id: 'reveal_views', label: 'Reveal Views' },
                 { id: 'delete', label: 'Delete' },
@@ -468,6 +624,7 @@ export function AdminPostsManager({
               const isSelected = selectedIds.has(post.id);
               const isEditingThis = editingPostId === post.id;
               const exactLookupId = post.authorVisitorId || post.authorKeyHash || '';
+              const flagReasons = flagReasonsByPostId.get(post.id) || [];
               return (
                 <div key={post.id} className="p-3 sm:p-4 space-y-2.5 hover:bg-white/[0.02] transition-colors">
                   <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
@@ -493,6 +650,18 @@ export function AdminPostsManager({
                           <span className="text-[11px] text-slate-400">
                             {post.images.length > 0 ? `${post.images.length} img` : 'text-only'}
                           </span>
+                          {post.isOfficial && (
+                            <span className="text-[10px] font-semibold uppercase text-emerald-300 bg-emerald-500/15 px-1.5 py-0.5 rounded inline-flex items-center gap-1">
+                              <ShieldCheck className="w-3 h-3" />
+                              Official
+                            </span>
+                          )}
+                          {post.pollQuestion && (
+                            <span className="text-[10px] font-semibold uppercase text-purple-300 bg-purple-500/15 px-1.5 py-0.5 rounded inline-flex items-center gap-1">
+                              <BarChart3 className="w-3 h-3" />
+                              Poll
+                            </span>
+                          )}
                           {post.isPinned && (
                             <span className="text-[10px] font-semibold uppercase text-blue-400">
                               Pinned
@@ -525,11 +694,15 @@ export function AdminPostsManager({
                               Expired
                             </span>
                           )}
-                          {post.reportCount > 0 && (
-                            <span className="text-[10px] font-semibold uppercase text-rose-400 font-mono-tabular">
-                              {post.reportCount} report(s)
+                          {flagReasons.map((reason) => (
+                            <span
+                              key={reason}
+                              className="text-[10px] font-semibold uppercase text-rose-200 bg-rose-500/20 border border-rose-500/35 px-1.5 py-0.5 rounded inline-flex items-center gap-1"
+                            >
+                              <AlertTriangle className="w-2.5 h-2.5 text-rose-400" />
+                              {reason}
                             </span>
-                          )}
+                          ))}
                           {post.authorActiveBan && (
                             <span className="text-[10px] font-semibold uppercase text-rose-300 bg-rose-500/15 px-1.5 py-0.5 rounded">
                               Banned: {post.authorActiveBan.banType}
@@ -687,6 +860,30 @@ export function AdminPostsManager({
                       >
                         <Ban className="w-3.5 h-3.5" />
                         <span>Ban User</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() =>
+                          void runSingleAction(
+                            post,
+                            post.isOfficial ? 'unmark_official' : 'mark_official'
+                          )
+                        }
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 ${
+                          post.isOfficial
+                            ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300'
+                            : 'bg-white/[0.05] hover:bg-white/[0.1] text-slate-300'
+                        }`}
+                        title={
+                          post.isOfficial
+                            ? 'Remove Official Notice badge'
+                            : 'Mark as Official Notice'
+                        }
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>{post.isOfficial ? 'Unmark Official' : 'Official'}</span>
                       </button>
 
                       <button
@@ -1117,6 +1314,97 @@ export function AdminPostsManager({
               >
                 {savingBoost && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 <span>Save Boosts & Visibility</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Publish Official Notice Modal */}
+      {noticeModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+        >
+          <form
+            onSubmit={handlePublishOfficialNotice}
+            className="w-full max-w-lg rounded-2xl bg-[#0F172A] border border-white/10 shadow-2xl overflow-hidden"
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.08] flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  <span>Publish Official Notice</span>
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Publishes directly to the feed with a verified Official Notice badge.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNoticeModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3 text-xs">
+              <div className="space-y-1">
+                <label className="text-slate-400 block">Official Author Label</label>
+                <input
+                  type="text"
+                  value={noticeAlias}
+                  onChange={(e) => setNoticeAlias(e.target.value)}
+                  maxLength={48}
+                  className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-slate-400 block">Notice Content (supports #hashtags)</label>
+                <textarea
+                  value={noticeContent}
+                  onChange={(e) => setNoticeContent(e.target.value)}
+                  rows={4}
+                  maxLength={2000}
+                  placeholder="Write an official campus notice, community rule reminder, or announcement..."
+                  className="w-full rounded-lg bg-[#090D16] border border-white/10 px-3 py-2 text-slate-100 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={noticePin}
+                  onChange={(e) => setNoticePin(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>Pin Official Notice to top of feed</span>
+              </label>
+            </div>
+
+            <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.08] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNoticeModalOpen(false)}
+                disabled={publishingNotice}
+                className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={publishingNotice || !noticeContent.trim()}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {publishingNotice ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Megaphone className="w-3.5 h-3.5" />
+                )}
+                <span>Publish Official Notice</span>
               </button>
             </div>
           </form>

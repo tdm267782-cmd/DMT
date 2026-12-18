@@ -34,10 +34,12 @@ import {
 } from './viewsAndSchedule';
 import type {
   CommentItem,
+  CommentPreview,
   FeedSort,
   ModerationOverlays,
   ModerationSettings,
   Post,
+  PostPoll,
   PostType,
   ReactionType,
   ReportReason,
@@ -52,8 +54,11 @@ export const EMPTY_MODERATION_OVERLAYS: ModerationOverlays = {
   deletedPostIds: [],
   pinnedPostIds: [],
   featuredPostIds: [],
+  officialPostIds: [],
   editedPosts: {},
+  editedTopics: {},
   postBoosts: {},
+  postPolls: {},
   hiddenCommentIds: [],
   deletedCommentIds: [],
 };
@@ -97,6 +102,9 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   announcementBanner: '',
   announcementStartAt: null,
   announcementEndAt: null,
+  composerNoticeEnabled: true,
+  composerNoticeText:
+    'Speak freely, stay respectful, and never share private details, phone numbers, or personal addresses.',
   enableTextPosts: true,
   enableImagePosts: true,
   enableComments: true,
@@ -918,6 +926,12 @@ function mapSiteConfigData(d: Record<string, unknown> | undefined): SiteConfig {
     announcementStartAt:
       typeof d.announcementStartAt === 'string' ? d.announcementStartAt : null,
     announcementEndAt: typeof d.announcementEndAt === 'string' ? d.announcementEndAt : null,
+    composerNoticeEnabled:
+      d.composerNoticeEnabled === undefined ? true : Boolean(d.composerNoticeEnabled),
+    composerNoticeText:
+      typeof d.composerNoticeText === 'string'
+        ? d.composerNoticeText
+        : DEFAULT_SITE_CONFIG.composerNoticeText,
     enableTextPosts: d.enableTextPosts === undefined ? true : Boolean(d.enableTextPosts),
     enableImagePosts: d.enableImagePosts === undefined ? true : Boolean(d.enableImagePosts),
     enableComments: d.enableComments === undefined ? true : Boolean(d.enableComments),
@@ -957,6 +971,7 @@ export async function fetchPublicRuntimeConfig(): Promise<{
   config: SiteConfig;
   moderationOverlays: ModerationOverlays;
   restriction: VisitorRestrictionState;
+  editablePostIds: string[];
 }> {
   try {
     const visitorId = getOrCreateVisitorId();
@@ -968,6 +983,7 @@ export async function fetchPublicRuntimeConfig(): Promise<{
       const data = await parseJsonSafely<{
         ok?: boolean;
         config?: Record<string, unknown>;
+        editablePostIds?: string[];
         moderationOverlays?: ModerationOverlays;
         restriction?: VisitorRestrictionState;
       }>(res);
@@ -976,6 +992,7 @@ export async function fetchPublicRuntimeConfig(): Promise<{
           config: mapSiteConfigData(data.config),
           moderationOverlays: data.moderationOverlays || { ...EMPTY_MODERATION_OVERLAYS },
           restriction: data.restriction || { restricted: false },
+          editablePostIds: Array.isArray(data.editablePostIds) ? data.editablePostIds : [],
         };
       }
     }
@@ -987,6 +1004,7 @@ export async function fetchPublicRuntimeConfig(): Promise<{
     config: await fetchSiteConfig(),
     moderationOverlays: { ...EMPTY_MODERATION_OVERLAYS },
     restriction: { restricted: false },
+    editablePostIds: [],
   };
 }
 
@@ -1008,22 +1026,30 @@ export function applyModerationOverlaysToPosts(
   const deletedSet = new Set(overlays.deletedPostIds);
   const pinnedSet = new Set(overlays.pinnedPostIds);
   const featuredSet = new Set(overlays.featuredPostIds);
+  const officialSet = new Set(overlays.officialPostIds || []);
+  const editedTopicsMap = overlays.editedTopics || {};
   const boosts = overlays.postBoosts || {};
+  const polls = overlays.postPolls || {};
 
   return posts
     .filter((p) => !hiddenSet.has(p.id) && !deletedSet.has(p.id))
     .map((p) => {
       const edited = overlays.editedPosts[p.id];
       const boost = boosts[p.id];
+      const overlayTopics = editedTopicsMap[p.id];
+      const poll = polls[p.id] ?? p.poll ?? null;
       return {
         ...p,
         isPinned: pinnedSet.has(p.id) || Boolean(p.isPinned),
         isFeatured: featuredSet.has(p.id),
+        isOfficial: officialSet.has(p.id) || Boolean(p.isOfficial),
+        poll,
         fakeLikesOffset: Math.max(0, Number(boost?.likes || 0)),
         fakeDislikesOffset: Math.max(0, Number(boost?.dislikes || 0)),
         fakeViewsOffset: Math.max(0, Number(boost?.views || 0)),
         viewsHidden: Boolean(boost?.viewsHidden),
         content: edited ? edited.content : p.content,
+        topics: Array.isArray(overlayTopics) && overlayTopics.length > 0 ? overlayTopics : p.topics,
         isEdited: edited ? true : p.isEdited,
         editedAt: edited?.editedAt ? new Date(edited.editedAt) : p.editedAt,
       };
@@ -1153,4 +1179,182 @@ export async function recordPostViewOnServer(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-Device Ownership Registration, Polls, Saved Bookmarks & Comment Previews
+// ---------------------------------------------------------------------------
+export async function registerPostExtras(params: {
+  postId: string;
+  pollQuestion?: string | null;
+  pollOptions?: string[] | null;
+}): Promise<void> {
+  try {
+    const visitorId = getOrCreateVisitorId();
+    const authorKeyHash = await getAuthorKeyHash().catch(() => '');
+    await fetch('/api/posts/register', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        postId: params.postId,
+        visitorId,
+        authorKeyHash,
+        pollQuestion: params.pollQuestion || null,
+        pollOptions: params.pollOptions || null,
+      }),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function voteOnPostPoll(params: {
+  postId: string;
+  optionIndex: number;
+}): Promise<PostPoll> {
+  const visitorId = getOrCreateVisitorId();
+  const res = await fetch('/api/posts/poll/vote', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      postId: params.postId,
+      optionIndex: params.optionIndex,
+      visitorId,
+    }),
+  });
+  const data = await parseJsonSafely<{ ok?: boolean; poll?: PostPoll; error?: string }>(res);
+  if (!res.ok || !data?.ok || !data.poll) {
+    throw new Error(data?.error || 'Unable to record your vote.');
+  }
+  return data.poll;
+}
+
+export async function authorEditPostCrossDevice(params: {
+  post: Post;
+  nextContent: string;
+}): Promise<Post> {
+  const visitorId = getOrCreateVisitorId();
+  const authorSecret = getOrCreateAuthorSecret();
+  const res = await fetch('/api/posts/author-edit', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      postId: params.post.id,
+      content: params.nextContent,
+      authorSecret,
+      visitorId,
+    }),
+  });
+  const data = await parseJsonSafely<{
+    ok?: boolean;
+    content?: string;
+    topics?: string[];
+    editedAt?: string;
+    error?: string;
+  }>(res);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to save edits.');
+  }
+  const hasImages = params.post.images.length > 0;
+  const nextContent = data.content ?? params.nextContent;
+  return {
+    ...params.post,
+    content: nextContent,
+    topics: Array.isArray(data.topics) ? data.topics : params.post.topics,
+    postType: !hasImages ? 'text' : nextContent.trim().length > 0 ? 'text_photo' : 'photo',
+    isEdited: true,
+    editedAt: data.editedAt ? new Date(data.editedAt) : new Date(),
+  };
+}
+
+export async function authorDeletePostCrossDevice(postId: string): Promise<void> {
+  const visitorId = getOrCreateVisitorId();
+  const authorSecret = getOrCreateAuthorSecret();
+  const res = await fetch('/api/posts/author-delete', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      postId,
+      authorSecret,
+      visitorId,
+    }),
+  });
+  const data = await parseJsonSafely<{ ok?: boolean; error?: string }>(res);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || 'Unable to delete post.');
+  }
+  removeOwnPostBaseline(postId);
+}
+
+export async function fetchCommentPreviews(
+  postIds: string[]
+): Promise<Record<string, CommentPreview>> {
+  const uniqueIds = Array.from(
+    new Set(postIds.filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id)))
+  ).slice(0, 30);
+  if (uniqueIds.length === 0) return {};
+  try {
+    const res = await fetch(
+      `/api/posts/comment-previews?postIds=${encodeURIComponent(uniqueIds.join(','))}`,
+      { credentials: 'include' }
+    );
+    if (!res.ok) return {};
+    const data = await parseJsonSafely<{
+      ok?: boolean;
+      previews?: Record<string, CommentPreview>;
+    }>(res);
+    return data?.ok && data.previews ? data.previews : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function fetchPostsByIds(postIds: string[]): Promise<Post[]> {
+  const uniqueIds = Array.from(
+    new Set(postIds.filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id)))
+  ).slice(0, 40);
+  if (uniqueIds.length === 0) return [];
+  const results = await Promise.all(
+    uniqueIds.map(async (id) => {
+      try {
+        return await fetchSinglePost(id);
+      } catch {
+        return null;
+      }
+    })
+  );
+  return results
+    .filter((p): p is Post => p !== null)
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+}
+
+const SAVED_POSTS_STORAGE_KEY = 'dm_saved_posts_v1';
+
+export function loadSavedPostIds(): string[] {
+  try {
+    const raw = localStorage.getItem(SAVED_POSTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
+  } catch {
+    return [];
+  }
+}
+
+export function toggleSavedPostId(postId: string): { savedIds: string[]; saved: boolean } {
+  const current = loadSavedPostIds();
+  const exists = current.includes(postId);
+  const next = exists
+    ? current.filter((id) => id !== postId)
+    : [postId, ...current.filter((id) => id !== postId)].slice(0, 150);
+  try {
+    localStorage.setItem(SAVED_POSTS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota
+  }
+  return { savedIds: next, saved: !exists };
+}
 

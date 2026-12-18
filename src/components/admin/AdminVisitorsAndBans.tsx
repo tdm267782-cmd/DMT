@@ -255,6 +255,8 @@ export function AdminQuickBanModal({
 
 export function AdminVisitorsManager({
   visitors,
+  uniquePeopleCount,
+  activePeopleCount,
   schemaMissing,
   dbError,
   loading,
@@ -266,6 +268,8 @@ export function AdminVisitorsManager({
   onConfirm,
 }: {
   visitors: AdminVisitorRecord[];
+  uniquePeopleCount?: number;
+  activePeopleCount?: number;
   schemaMissing: boolean;
   dbError?: string | null;
   loading: boolean;
@@ -333,14 +337,48 @@ export function AdminVisitorsManager({
     return <AdminSkeletonBlock rows={7} />;
   }
 
+  const computedUniquePeople =
+    typeof uniquePeopleCount === 'number'
+      ? uniquePeopleCount
+      : new Set(visitors.map((v) => v.personKey || (v.ipHash ? `ip:${v.ipHash}` : `vis:${v.visitorId}`))).size;
+  const computedActivePeople =
+    typeof activePeopleCount === 'number'
+      ? activePeopleCount
+      : new Set(
+          visitors
+            .filter((v) => v.isOnline)
+            .map((v) => v.personKey || (v.ipHash ? `ip:${v.ipHash}` : `vis:${v.visitorId}`))
+        ).size;
+
   return (
     <div className="space-y-4">
+      <div className="grid grid-cols-3 gap-2.5">
+        <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] px-3.5 py-2.5">
+          <div className="text-[11px] text-slate-400">Unique Users (by IP)</div>
+          <div className="text-lg sm:text-xl font-bold font-mono-tabular text-slate-100">
+            {computedUniquePeople}
+          </div>
+        </div>
+        <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] px-3.5 py-2.5">
+          <div className="text-[11px] text-slate-400">Active Now (by IP)</div>
+          <div className="text-lg sm:text-xl font-bold font-mono-tabular text-emerald-400">
+            {computedActivePeople}
+          </div>
+        </div>
+        <div className="rounded-xl bg-[#0F172A] border border-white/[0.08] px-3.5 py-2.5">
+          <div className="text-[11px] text-slate-400">Device Sessions</div>
+          <div className="text-lg sm:text-xl font-bold font-mono-tabular text-blue-300">
+            {visitors.length}
+          </div>
+        </div>
+      </div>
+
       <div className="rounded-xl bg-blue-500/10 border border-blue-500/25 px-4 py-3 flex items-start gap-2.5 text-xs text-blue-200">
         <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
         <span>
-          Dark Monastalks remains 100% anonymous with zero accounts or registration. Visitors shown
-          here are tracked solely by ephemeral browser visitor ID, masked network hint, device/browser
-          summary, and session timing.
+          Visitors on the same IP (e.g. phone + laptop on the same network) are grouped as 1 unique
+          user and share cross-device post edit/delete ownership. Individual device sessions remain
+          listed below for granular moderation.
         </span>
       </div>
 
@@ -413,6 +451,11 @@ export function AdminVisitorsManager({
                   {v.isOnline && (
                     <span className="text-[10px] font-semibold uppercase text-emerald-400">
                       Online
+                    </span>
+                  )}
+                  {(v.linkedDeviceCount ?? 1) > 1 && (
+                    <span className="text-[10px] font-semibold uppercase text-blue-300 bg-blue-500/15 px-1.5 py-0.5 rounded font-mono-tabular">
+                      {v.linkedDeviceCount} devices on IP
                     </span>
                   )}
                   {v.activeBan && (

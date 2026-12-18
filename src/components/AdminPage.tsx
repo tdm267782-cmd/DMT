@@ -116,8 +116,13 @@ export function AdminPage(_props: AdminPageProps) {
 
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [posts, setPosts] = useState<AdminPostRecord[]>([]);
+  const [watchlistKeywords, setWatchlistKeywords] = useState<string[]>([]);
   const [comments, setComments] = useState<AdminCommentRecord[]>([]);
   const [visitors, setVisitors] = useState<AdminVisitorRecord[]>([]);
+  const [visitorSummary, setVisitorSummary] = useState<{
+    uniquePeopleCount: number;
+    activePeopleCount: number;
+  } | null>(null);
   const [visitorsSchemaMissing, setVisitorsSchemaMissing] = useState(false);
   const [visitorsDbError, setVisitorsDbError] = useState<string | null>(null);
   const [bans, setBans] = useState<AdminBanRecord[]>([]);
@@ -172,6 +177,7 @@ export function AdminPage(_props: AdminPageProps) {
           case 'posts': {
             const res = await fetchAdminPosts();
             setPosts(res.posts);
+            setWatchlistKeywords(res.watchlistKeywords || []);
             break;
           }
           case 'comments': {
@@ -182,6 +188,11 @@ export function AdminPage(_props: AdminPageProps) {
           case 'visitors': {
             const res = await fetchAdminVisitors();
             setVisitors(res.visitors);
+            setVisitorSummary({
+              uniquePeopleCount: res.uniquePeopleCount ?? res.visitors.length,
+              activePeopleCount:
+                res.activePeopleCount ?? res.visitors.filter((v) => v.isOnline).length,
+            });
             setVisitorsSchemaMissing(res.schemaMissing);
             setVisitorsDbError(res.dbError || null);
             break;
@@ -649,6 +660,7 @@ export function AdminPage(_props: AdminPageProps) {
           {section === 'posts' && (
             <AdminPostsManager
               posts={posts}
+              watchlistKeywords={watchlistKeywords}
               loading={loadingSection}
               initialSearch={postsSearchQuery}
               onClearInitialSearch={() => setPostsSearchQuery('')}
@@ -675,6 +687,8 @@ export function AdminPage(_props: AdminPageProps) {
           {section === 'visitors' && (
             <AdminVisitorsManager
               visitors={visitors}
+              uniquePeopleCount={visitorSummary?.uniquePeopleCount}
+              activePeopleCount={visitorSummary?.activePeopleCount}
               schemaMissing={visitorsSchemaMissing}
               dbError={visitorsDbError}
               loading={loadingSection}

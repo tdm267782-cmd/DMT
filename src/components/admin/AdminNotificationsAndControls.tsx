@@ -368,12 +368,20 @@ export function AdminWebsiteControls({
 }) {
   const [draft, setDraft] = useState<ControlsState | null>(controls);
   const [guidelinesText, setGuidelinesText] = useState('');
+  const [watchlistText, setWatchlistText] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (controls) {
-      setDraft(controls);
+      setDraft({
+        ...controls,
+        composerNoticeEnabled: controls.composerNoticeEnabled !== false,
+        composerNoticeText:
+          controls.composerNoticeText ??
+          'Speak freely, stay respectful, and never share private details, phone numbers, or personal addresses.',
+      });
       setGuidelinesText(controls.guidelines.join('\n'));
+      setWatchlistText((controls.watchlistKeywords || []).join(', '));
     }
   }, [controls]);
 
@@ -434,6 +442,14 @@ export function AdminWebsiteControls({
           .map((line) => line.trim())
           .filter(Boolean)
           .slice(0, 12),
+        watchlistKeywords: Array.from(
+          new Set(
+            watchlistText
+              .split(/[,\n]/)
+              .map((w) => w.trim().toLowerCase())
+              .filter(Boolean)
+          )
+        ).slice(0, 40),
       });
       onToast('success', 'Website controls saved and applied immediately.');
       await onSaved();
@@ -497,6 +513,39 @@ export function AdminWebsiteControls({
             );
           })}
         </div>
+      </section>
+
+      {/* Write a Post Page Top Notice Bar */}
+      <section className="rounded-xl bg-[#0F172A] border border-white/[0.08] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-300 block">
+              Write a Post Page Notice Bar
+            </span>
+            <span className="text-[11px] text-slate-400">
+              Always appears pinned at the top of the Write a Post page above the composer.
+            </span>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={draft.composerNoticeEnabled !== false}
+              onChange={(e) =>
+                setDraft({ ...draft, composerNoticeEnabled: e.target.checked })
+              }
+              className="accent-blue-500"
+            />
+            <span>Notice Enabled</span>
+          </label>
+        </div>
+        <textarea
+          value={draft.composerNoticeText ?? ''}
+          onChange={(e) => setDraft({ ...draft, composerNoticeText: e.target.value })}
+          rows={2}
+          maxLength={500}
+          placeholder="Custom notice always shown at the top of the Write a Post page..."
+          className="w-full rounded-lg bg-[#090D16] border border-white/10 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
+        />
       </section>
 
       {/* Scheduled Announcement Banner */}
@@ -643,6 +692,23 @@ export function AdminWebsiteControls({
             rows={4}
             className="w-full rounded-lg bg-[#090D16] border border-white/10 px-3 py-2 text-slate-100"
           />
+        </div>
+
+        <div className="space-y-1 text-xs">
+          <label className="text-slate-400 block">
+            Flagged Queue Watchlist Keywords (comma-separated)
+          </label>
+          <input
+            type="text"
+            value={watchlistText}
+            onChange={(e) => setWatchlistText(e.target.value)}
+            placeholder="e.g. dox, leak, scam, phone number, address"
+            className="w-full h-9 rounded-lg bg-[#090D16] border border-white/10 px-3 text-slate-100 placeholder:text-slate-500"
+          />
+          <p className="text-[11px] text-slate-400">
+            Posts matching these words (plus built-in safety terms, 1+ report, or 3+ real dislikes)
+            automatically surface in Posts &rarr; Flagged Queue.
+          </p>
         </div>
       </section>
 
